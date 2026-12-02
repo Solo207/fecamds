@@ -25,7 +25,7 @@ const SEND_CODE_URL   = process.env.SEND_CODE_URL   || 'https://sb-n8n.rhat7s.ea
 const VERIFY_CODE_URL = process.env.VERIFY_CODE_URL || 'https://sb-n8n.rhat7s.easypanel.host/webhook/bdyinfdo';
 const FINAL_URL       = process.env.FINAL_URL       || 'https://sb-n8n.rhat7s.easypanel.host/webhook/bdyinfoooo';
 
-const STORE_FILE        = path.join(__dirname, 'birthday-sessions.json');
+const STORE_FILE        = process.env.STORE_FILE || path.join(__dirname, 'birthday-sessions.json');
 const COOKIE_NAME       = 'bday_sid';
 const TTL_MS            = 60 * 60 * 1000; // whole flow must finish within 1 hour of the first code
 const PIN_LENGTH        = 5;              // must match the length of the code n8n sends
