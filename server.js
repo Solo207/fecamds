@@ -33,6 +33,7 @@ const MAX_PIN_ATTEMPTS  = 3;              // session is reset after this many wr
 const MAX_PHONE_CHANGES = 3;              // session is reset after this many "go back" clicks
 const COUNTRY_CODE      = '234';          // fixed +234 shown in front of the number box
 const PHONE_LENGTH      = 10;             // digits typed after +234 (no leading 0)
+const SUPPORT_URL       = 'https://wa.me/2348138450036'; // "Contact the admin" link shown on every page
 const NAME_MAX          = 60;
 const POSITION_MAX      = 100;            // optional "position held" answer
 
@@ -561,6 +562,9 @@ const BASE_STYLE = `
   .thumb img{width:100%;height:100%;object-fit:cover;display:block;}
   .thumb button{position:absolute;top:4px;right:4px;width:24px;height:24px;border-radius:50%;border:none;background:rgba(0,0,0,.72);color:#fff;cursor:pointer;font-size:.8rem;line-height:24px;}
   .thumb .size{position:absolute;left:0;right:0;bottom:0;font-family:var(--mono);font-size:.6rem;padding:3px 5px;background:rgba(0,0,0,.62);color:#fff;}
+  .support{margin-top:22px;padding-top:14px;border-top:1px solid var(--border);text-align:center;font-size:.78rem;color:var(--muted);}
+  .support a{color:var(--accent2);font-weight:600;text-decoration:underline;}
+  .support a:hover{color:var(--text);}
   @media(max-width:380px){.card{padding:26px 18px;}}
 `;
 
@@ -611,7 +615,7 @@ function shell(bodyHtml, title, extraScript) {
     ? `<div class="bg-image photo" style="background-image:url('${escapeHtml(bg)}')"></div>`
     : '<div class="bg-image"></div>'; })()}
   <div class="bg-veil"></div>
-  <div class="wrap"><div class="card"><img class="logo" src="/assets/logo.png" alt="FECAMDS logo" width="76" height="76"/>${bodyHtml}</div></div>
+  <div class="wrap"><div class="card"><img class="logo" src="/assets/logo.png" alt="FECAMDS logo" width="76" height="76"/>${bodyHtml}<div class="support">Need help? <a href="${escapeHtml(SUPPORT_URL)}" target="_blank" rel="noopener noreferrer">Contact the admin</a></div></div></div>
   ${extraScript || ''}
   </body></html>`;
 }
