@@ -6,6 +6,7 @@ COPY package*.json ./
 RUN npm install --omit=dev && npm cache clean --force
 
 COPY server.js ./
+COPY public ./public
 
 # Session file lives here; mount a volume on /data to survive redeploys
 RUN mkdir -p /data && chown -R node:node /data /app
