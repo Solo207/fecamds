@@ -562,7 +562,7 @@ const BASE_STYLE = `
     cursor:pointer;transition:all .2s;background:var(--accent);color:#111;}
   .btn:hover:not(:disabled){transform:translateY(-1px);background:#ffdd1f;box-shadow:0 6px 18px rgba(255,212,0,.5);}
   .btn:disabled{opacity:.45;cursor:not-allowed;transform:none;box-shadow:none;}
-  .btn.locked:disabled{opacity:.5;filter:blur(1.2px) grayscale(.4);}   /* requirements not met yet */
+  .btn.locked:disabled{opacity:.55;filter:blur(.5px) grayscale(.4);}   /* requirements not met yet */
   .link-btn{background:none;border:none;color:var(--muted);font-family:'Sora',sans-serif;font-size:.8rem;cursor:pointer;text-decoration:underline;}
   .link-btn:disabled{opacity:.4;cursor:default;}
   .pin-row{display:flex;gap:8px;margin-bottom:14px;}
