@@ -1,0 +1,883 @@
+// ── RoughBOOK Birthday server ─────────────────────────────────────────────────
+// npm install express cookie-parser multer   ← run once (needs Node 18+: built-in fetch/FormData/Blob)
+//
+// Flow:
+//   1. name + WhatsApp number ─► SEND_CODE_URL   → expects { code: "" } or { info: "error text" }
+//   2. code from WhatsApp     ─► VERIFY_CODE_URL → expects { month, year, items: [...] } or { info }
+//   3. day (in that month only) + dropdown choice + images ─► FINAL_URL (multipart/form-data)
+//
+// Each visitor's progress is kept server-side, keyed by an httpOnly cookie, so a later
+// step's page is never sent until the earlier step has really succeeded.
+const express      = require('express');
+const cookieParser = require('cookie-parser');
+const multer       = require('multer');
+const { randomUUID } = require('crypto');
+const fs   = require('fs');
+const path = require('path');
+
+const app = express();
+app.set('trust proxy', true); // behind Easypanel/Traefik: real client IP + https detection
+app.use(express.json({ limit: '100kb' }));
+app.use(cookieParser());
+
+// ── Config ────────────────────────────────────────────────────────────────────
+const SEND_CODE_URL   = process.env.SEND_CODE_URL   || 'https://sb-n8n.rhat7s.easypanel.host/webhook/bdyinfo';
+const VERIFY_CODE_URL = process.env.VERIFY_CODE_URL || 'https://sb-n8n.rhat7s.easypanel.host/webhook/bdyinfdo';
+const FINAL_URL       = process.env.FINAL_URL       || 'https://sb-n8n.rhat7s.easypanel.host/webhook/bdyinfoooo';
+
+const STORE_FILE        = path.join(__dirname, 'birthday-sessions.json');
+const COOKIE_NAME       = 'bday_sid';
+const TTL_MS            = 60 * 60 * 1000; // whole flow must finish within 1 hour of the first code
+const PIN_LENGTH        = 5;              // must match the length of the code n8n sends
+const MAX_PIN_ATTEMPTS  = 3;              // session is reset after this many wrong codes
+const MAX_PHONE_CHANGES = 3;              // session is reset after this many "go back" clicks
+const COUNTRY_CODE      = '234';          // fixed +234 shown in front of the number box
+const PHONE_LENGTH      = 10;             // digits typed after +234 (no leading 0)
+const NAME_MAX          = 60;
+
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB per image
+const MIN_IMAGES      = 1;
+const MAX_IMAGES      = 3;
+const ALLOWED_EXT     = ['.jpg', '.jpeg', '.png', '.webp'];
+const ALLOWED_MIME    = ['image/jpeg', 'image/png', 'image/webp'];
+const DROPDOWN_LABEL  = 'Choose an option';
+
+// Abuse guard: every code request makes n8n send a WhatsApp message.
+const SENDS_PER_IP_PER_HOUR    = 10;
+const SENDS_PER_PHONE_PER_HOUR = 3;
+
+const MONTH_NAMES = ['January','February','March','April','May','June','July','August','September','October','November','December'];
+
+// ── Session store (in memory, mirrored to disk with atomic writes) ───────────
+let store = {};
+try { if (fs.existsSync(STORE_FILE)) store = JSON.parse(fs.readFileSync(STORE_FILE, 'utf8')); }
+catch (e) { console.error('Could not load session store:', e.message); }
+
+let writeQueue = Promise.resolve();
+function persist() {
+  const snapshot = JSON.stringify(store);
+  writeQueue = writeQueue
+    .then(async () => {
+      const tmp = STORE_FILE + '.tmp';
+      await fs.promises.writeFile(tmp, snapshot, 'utf8');
+      await fs.promises.rename(tmp, STORE_FILE); // atomic on Linux
+    })
+    .catch(err => console.error('persist error:', err.message));
+}
+
+function purgeExpired() {
+  const now = Date.now();
+  let removed = 0;
+  for (const sid of Object.keys(store)) if (now > store[sid].expiresAt) { delete store[sid]; removed++; }
+  if (removed) { persist(); console.log(`Cleanup: removed ${removed} expired session(s)`); }
+}
+setInterval(purgeExpired, 5 * 60 * 1000);
+
+function getSession(req) {
+  const sid = req.cookies?.[COOKIE_NAME];
+  if (!sid || !store[sid]) return null;
+  if (Date.now() > store[sid].expiresAt) { delete store[sid]; persist(); return null; }
+  return { sid, record: store[sid] };
+}
+
+function endSession(res, sid) {
+  if (sid && store[sid]) { delete store[sid]; persist(); }
+  res.clearCookie(COOKIE_NAME);
+}
+
+// ── Rate limiting ─────────────────────────────────────────────────────────────
+const hits = new Map();
+function overLimit(key, max, windowMs = 60 * 60 * 1000) {
+  const now = Date.now();
+  const recent = (hits.get(key) || []).filter(t => now - t < windowMs);
+  if (recent.length >= max) { hits.set(key, recent); return true; }
+  recent.push(now);
+  hits.set(key, recent);
+  return false;
+}
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, arr] of hits) if (!arr.some(t => now - t < 60 * 60 * 1000)) hits.delete(k);
+}, 10 * 60 * 1000);
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+function escapeHtml(str) {
+  return String(str ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
+}
+
+// Safe to drop inside a <script> tag.
+function safeJson(obj) {
+  return JSON.stringify(obj).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
+}
+
+function isValidPhone(digits) {
+  return new RegExp('^[1-9][0-9]{' + (PHONE_LENGTH - 1) + '}$').test(digits);
+}
+
+// '2348031234567' → '+234 803 123 4567'
+function formatPhone(full) {
+  const local = String(full || '').slice(COUNTRY_CODE.length);
+  return `+${COUNTRY_CODE} ${local.slice(0, 3)} ${local.slice(3, 6)} ${local.slice(6)}`.trim();
+}
+
+// Accepts 2, "2", "02", "February", "feb" → 2
+function parseMonth(v) {
+  if (v == null) return null;
+  const s = String(v).trim().toLowerCase();
+  if (/^\d{1,2}$/.test(s)) { const n = Number(s); return n >= 1 && n <= 12 ? n : null; }
+  if (s.length < 3) return null;
+  const i = MONTH_NAMES.findIndex(m => m.slice(0, 3).toLowerCase() === s.slice(0, 3));
+  return i >= 0 ? i + 1 : null;
+}
+
+function parseYear(v) {
+  const y = parseInt(String(v ?? '').trim(), 10);
+  return y >= 1900 && y <= 2200 ? y : null;
+}
+
+// Leap years are handled automatically: day 0 of the next month is the last day of this one.
+function daysInMonth(year, month) {
+  return new Date(Date.UTC(year, month, 0)).getUTCDate();
+}
+
+// Accepts ["A","B"] or [{label|name|value|title: "A"}, ...]
+function normalizeItems(v) {
+  if (!Array.isArray(v)) return [];
+  const out = [];
+  for (const it of v) {
+    const raw = (typeof it === 'string' || typeof it === 'number') ? it : (it && (it.label ?? it.name ?? it.value ?? it.title));
+    const s = raw == null ? '' : String(raw).trim();
+    if (s && !out.includes(s)) out.push(s);
+  }
+  return out.slice(0, 300);
+}
+
+// n8n often wraps a single response object in an array.
+function unwrap(data) {
+  return Array.isArray(data) ? (data[0] ?? null) : data;
+}
+
+function infoText(d) {
+  if (!d || d.info == null) return null;
+  const s = String(d.info).trim();
+  return s || null;
+}
+
+// Checks the file's actual bytes, not just its name, so a renamed .exe can't get through.
+function sniffImage(buf) {
+  if (buf.length >= 3 && buf[0] === 0xFF && buf[1] === 0xD8 && buf[2] === 0xFF) return 'image/jpeg';
+  if (buf.length >= 8 && buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]))) return 'image/png';
+  if (buf.length >= 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') return 'image/webp';
+  return null;
+}
+
+function safeFileName(original, index, mime) {
+  const ext = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp' }[mime] || '';
+  const base = path.basename(String(original || ''), path.extname(String(original || ''))).replace(/[^\w.-]+/g, '_').slice(0, 60);
+  return (base || `image_${index + 1}`) + ext;
+}
+
+async function callWebhook(url, body, isForm = false) {
+  try {
+    const r = await fetch(url, {
+      method: 'POST',
+      headers: isForm ? undefined : { 'Content-Type': 'application/json' },
+      body: isForm ? body : JSON.stringify(body),
+      signal: AbortSignal.timeout(isForm ? 120000 : 20000)
+    });
+    // Read as text first — n8n can reply with a plain string instead of JSON.
+    const raw = await r.text();
+    let data = null;
+    try { data = raw ? JSON.parse(raw) : null; } catch (e) { /* not JSON */ }
+    return { reachable: true, httpOk: r.ok, status: r.status, data: unwrap(data), raw };
+  } catch (e) {
+    console.error('Webhook call failed:', url, e.message);
+    return { reachable: false, httpOk: false, status: 0, data: null, raw: '' };
+  }
+}
+
+// Guard for every step after the first: valid session + on the expected stage.
+function requireStage(stage) {
+  return (req, res, next) => {
+    const s = getSession(req);
+    if (!s) return res.status(410).json({ ok: false, expired: true, error: 'Your session has expired. Please start again.' });
+    if (s.record.stage !== stage) return res.status(409).json({ ok: false, stale: true, error: 'This step is not available right now.' });
+    req.bday = s;
+    next();
+  };
+}
+
+// ── Upload handling (memory only — images are forwarded, never written to disk) ─
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_IMAGE_BYTES, files: MAX_IMAGES, fields: 10, fieldSize: 10 * 1024 },
+  fileFilter: (req, file, cb) => {
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    if (!ALLOWED_EXT.includes(ext) || !ALLOWED_MIME.includes(file.mimetype)) {
+      const err = new Error('Bad file type'); err.code = 'BAD_TYPE'; return cb(err);
+    }
+    cb(null, true);
+  }
+});
+
+const EXT_LIST = 'JPG, PNG or WebP';
+const MAX_MB   = Math.round(MAX_IMAGE_BYTES / (1024 * 1024));
+
+function receiveImages(req, res, next) {
+  upload.array('images', MAX_IMAGES)(req, res, err => {
+    if (!err) return next();
+    let msg = 'Could not read the upload. Please try again.';
+    if (err.code === 'LIMIT_FILE_SIZE') msg = `Each image must be ${MAX_MB} MB or smaller.`;
+    else if (err.code === 'LIMIT_FILE_COUNT' || err.code === 'LIMIT_UNEXPECTED_FILE') msg = `You can upload at most ${MAX_IMAGES} images.`;
+    else if (err.code === 'BAD_TYPE') msg = `Only ${EXT_LIST} images are allowed.`;
+    res.status(400).json({ ok: false, error: msg });
+  });
+}
+
+// ── Routes ────────────────────────────────────────────────────────────────────
+app.get('/', (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const s = getSession(req);
+  res.send(s ? renderStage(s.record) : contactPage(null));
+});
+
+// Step 1: name + number → n8n sends the code on WhatsApp
+app.post('/api/contact', async (req, res) => {
+  let s = getSession(req);
+  if (s && s.record.stage !== 'contact') return res.status(409).json({ ok: false, stale: true, error: 'This step is not available right now.' });
+
+  const name   = String(req.body?.name || '').trim().replace(/\s+/g, ' ');
+  // Same normalisation as the browser: 0803…, 234803…, +234 803… → 8031234567
+  let digits = String(req.body?.phone || '').replace(/\D/g, '');
+  if (digits.startsWith(COUNTRY_CODE) && digits.length > PHONE_LENGTH) digits = digits.slice(COUNTRY_CODE.length);
+  digits = digits.replace(/^0+/, '');
+  if (name.length < 2 || name.length > NAME_MAX) return res.status(400).json({ ok: false, error: 'Please enter your name.' });
+  if (!isValidPhone(digits)) return res.status(400).json({ ok: false, error: `Please enter all ${PHONE_LENGTH} digits of your WhatsApp number.` });
+  const phone = COUNTRY_CODE + digits;
+
+  if (overLimit('ip:' + req.ip, SENDS_PER_IP_PER_HOUR) || overLimit('phone:' + phone, SENDS_PER_PHONE_PER_HOUR)) {
+    return res.status(429).json({ ok: false, error: 'Too many code requests. Please wait a while and try again.' });
+  }
+
+  const result = await callWebhook(SEND_CODE_URL, { name, phone });
+  if (!result.reachable) return res.status(502).json({ ok: false, error: 'Could not reach the verification service. Please try again.' });
+
+  const info = infoText(result.data);
+  if (info) return res.status(400).json({ ok: false, error: info });
+
+  const codeSent = result.data && typeof result.data === 'object' && Object.prototype.hasOwnProperty.call(result.data, 'code');
+  if (!codeSent) {
+    console.error('Unexpected send-code response:', result.status, result.raw.slice(0, 300));
+    return res.status(502).json({ ok: false, error: 'Could not send a code right now. Please try again.' });
+  }
+
+  if (!s) {
+    const sid = randomUUID();
+    store[sid] = { createdAt: Date.now(), expiresAt: Date.now() + TTL_MS, stage: 'contact', phoneChanges: 0 };
+    s = { sid, record: store[sid] };
+    res.cookie(COOKIE_NAME, sid, { httpOnly: true, sameSite: 'lax', secure: req.secure, maxAge: TTL_MS });
+  }
+
+  Object.assign(s.record, { name, phone, stage: 'pin', attempts: 0, codeSentAt: Date.now() });
+  persist();
+  res.json({ ok: true });
+});
+
+// Step 2: code → n8n verifies and returns { month, year, items }
+app.post('/api/verify', requireStage('pin'), async (req, res) => {
+  const { sid, record } = req.bday;
+  const code = String(req.body?.code || '').trim();
+  if (!new RegExp(`^\\d{${PIN_LENGTH}}$`).test(code)) return res.status(400).json({ ok: false, error: `Please enter the ${PIN_LENGTH}-digit code.` });
+
+  const result = await callWebhook(VERIFY_CODE_URL, { name: record.name, phone: record.phone, code });
+  if (!result.reachable) return res.status(502).json({ ok: false, error: 'Could not reach the verification service. Please try again.' });
+
+  const d     = result.data && typeof result.data === 'object' ? result.data : null;
+  const month = parseMonth(d?.month);
+  const year  = parseYear(d?.year);
+
+  if (!infoText(d) && month && year) {
+    record.calendar = { month, year };
+    record.items    = normalizeItems(d.items ?? d.options ?? d.list);
+    record.stage    = 'birthday';
+    record.attempts = 0;
+    persist();
+    return res.json({ ok: true });
+  }
+
+  if (!infoText(d)) console.error('Unexpected verify response:', result.status, result.raw.slice(0, 300));
+
+  record.attempts = (record.attempts || 0) + 1;
+  if (record.attempts >= MAX_PIN_ATTEMPTS) {
+    endSession(res, sid);
+    return res.json({ ok: false, locked: true, error: 'Too many incorrect attempts. Please start again.' });
+  }
+  persist();
+  const remaining = MAX_PIN_ATTEMPTS - record.attempts;
+  res.json({ ok: false, error: `${infoText(d) || 'Incorrect code, try again.'} (${remaining} attempt${remaining === 1 ? '' : 's'} left)` });
+});
+
+// From the code page: go back and fix the number (capped so codes can't be spammed)
+app.post('/api/back', requireStage('pin'), (req, res) => {
+  const { sid, record } = req.bday;
+  record.phoneChanges = (record.phoneChanges || 0) + 1;
+  if (record.phoneChanges > MAX_PHONE_CHANGES) {
+    endSession(res, sid);
+    return res.json({ ok: false, locked: true, error: 'Too many number changes. Please start again.' });
+  }
+  record.stage = 'contact';
+  record.attempts = 0;
+  persist();
+  res.json({ ok: true });
+});
+
+// Step 3: day + dropdown choice + images → final webhook
+app.post('/api/submit', requireStage('birthday'), receiveImages, async (req, res) => {
+  const { record } = req.bday;
+  const files = req.files || [];
+  const { month, year } = record.calendar;
+
+  const day = parseInt(req.body?.day, 10);
+  if (!(day >= 1 && day <= daysInMonth(year, month))) return res.status(400).json({ ok: false, error: 'Please pick a day on the calendar.' });
+
+  let selection = null;
+  if (record.items?.length) {
+    selection = String(req.body?.selection || '');
+    if (!record.items.includes(selection)) return res.status(400).json({ ok: false, error: 'Please choose an option from the list.' });
+  }
+
+  if (files.length < MIN_IMAGES) return res.status(400).json({ ok: false, error: `Please add at least ${MIN_IMAGES} image${MIN_IMAGES === 1 ? '' : 's'}.` });
+  const sniffed = files.map(f => sniffImage(f.buffer));
+  const badIndex = sniffed.findIndex(m => !m);
+  if (badIndex >= 0) return res.status(400).json({ ok: false, error: `"${files[badIndex].originalname}" is not a valid ${EXT_LIST} image.` });
+
+  const pad  = n => String(n).padStart(2, '0');
+  const form = new FormData();
+  form.append('name', record.name);
+  form.append('phone', record.phone);
+  form.append('day', String(day));
+  form.append('month', String(month));
+  form.append('month_name', MONTH_NAMES[month - 1]);
+  form.append('year', String(year));
+  form.append('date', `${year}-${pad(month)}-${pad(day)}`);
+  if (selection !== null) form.append('selection', selection);
+  form.append('image_count', String(files.length));
+  form.append('submitted_at', new Date().toISOString());
+  files.forEach((f, i) => form.append(`image_${i + 1}`, new Blob([f.buffer], { type: sniffed[i] }), safeFileName(f.originalname, i, sniffed[i])));
+
+  const result = await callWebhook(FINAL_URL, form, true);
+  if (!result.reachable) return res.status(502).json({ ok: false, error: 'Could not reach the server. Please try again.' });
+
+  const info = infoText(result.data);
+  if (info) return res.status(400).json({ ok: false, error: info });
+  if (!result.httpOk) {
+    console.error('Final webhook failed:', result.status, result.raw.slice(0, 300));
+    return res.status(502).json({ ok: false, error: 'Your details could not be submitted. Please try again.' });
+  }
+
+  record.stage = 'done';
+  record.submitted = { day, selection };
+  persist();
+  res.json({ ok: true });
+});
+
+// "Submit another" from the done page, or any manual restart
+app.post('/api/reset', (req, res) => {
+  endSession(res, req.cookies?.[COOKIE_NAME]);
+  res.json({ ok: true });
+});
+
+app.get('/health', (req, res) => res.json({ status: 'ok', service: 'RoughBOOK Birthday' }));
+
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => console.log(`Birthday server running on port ${PORT}`));
+
+// ── Page shell ────────────────────────────────────────────────────────────────
+const FAVICON = `data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%23090b18'/><rect x='8' y='14' width='16' height='11' rx='2' fill='none' stroke='%233b82f6' stroke-width='2'/><line x1='16' y1='14' x2='16' y2='9' stroke='%23f59e0b' stroke-width='2' stroke-linecap='round'/><circle cx='16' cy='7.5' r='1.6' fill='%23f59e0b'/></svg>`;
+
+const BASE_STYLE = `
+  *,*::before,*::after{box-sizing:border-box;margin:0;padding:0;}
+  :root{
+    --bg:#090b18;--surface:#0d1626;--surface2:#121d30;--border:#1e2d45;
+    --accent:#3b82f6;--accent2:#60a5fa;--good:#22c55e;--bad:#ef4444;
+    --amber:#f59e0b;--text:#e2e8f0;--muted:#64748b;--mono:'JetBrains Mono',monospace;
+  }
+  body{background:var(--bg);color:var(--text);font-family:'Sora',sans-serif;min-height:100vh;margin:0;overflow-x:hidden;}
+  .bg-aura{position:fixed;inset:-25%;z-index:0;pointer-events:none;opacity:.9;
+    background:conic-gradient(from 0deg at 50% 50%,rgba(59,130,246,.24),rgba(20,184,166,.18),rgba(124,58,237,.24),rgba(59,130,246,.18),rgba(20,184,166,.20),rgba(59,130,246,.24));
+    filter:blur(65px);animation:auraSpin 20s linear infinite;}
+  @keyframes auraSpin{to{transform:rotate(360deg);}}
+  .bg-grid{position:fixed;inset:0;z-index:0;pointer-events:none;
+    background-image:linear-gradient(rgba(99,102,241,.11) 1px,transparent 1px),linear-gradient(90deg,rgba(99,102,241,.11) 1px,transparent 1px);
+    background-size:44px 44px;animation:gridPulse 4s ease-in-out infinite;}
+  @keyframes gridPulse{0%,100%{opacity:.55;}50%{opacity:1;}}
+  .bg-orb{position:fixed;border-radius:50%;pointer-events:none;z-index:0;filter:blur(60px);}
+  .bg-orb-1{width:600px;height:600px;top:-160px;right:-120px;background:radial-gradient(circle,rgba(99,102,241,.32) 0%,transparent 70%);animation:orbFloat 7s ease-in-out infinite;}
+  .bg-orb-2{width:480px;height:480px;bottom:5%;left:-120px;background:radial-gradient(circle,rgba(20,184,166,.28) 0%,transparent 70%);animation:orbFloat 9s ease-in-out infinite reverse;}
+  @keyframes orbFloat{0%,100%{transform:translateY(0) scale(1);}50%{transform:translateY(-50px) scale(1.1);}}
+  .wrap{max-width:440px;margin:0 auto;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px 16px;position:relative;z-index:1;}
+  .card{background:var(--surface);border:1px solid var(--border);border-radius:18px;padding:32px 26px;width:100%;animation:slideIn .35s cubic-bezier(.4,0,.2,1);}
+  @keyframes slideIn{from{opacity:0;transform:translateY(14px);}to{opacity:1;transform:translateY(0);}}
+  @keyframes fadeIn{from{opacity:0;}to{opacity:1;}}
+  .eyebrow{font-family:var(--mono);font-size:.7rem;color:var(--accent);letter-spacing:.14em;text-transform:uppercase;margin-bottom:6px;}
+  h1{font-size:1.35rem;font-weight:600;margin-bottom:8px;}
+  .sub{color:var(--muted);font-size:.86rem;line-height:1.55;margin-bottom:22px;}
+  .sub strong{color:var(--text);}
+  .steps{display:flex;gap:6px;margin-bottom:22px;}
+  .step-dot{height:3px;flex:1;border-radius:2px;background:var(--border);}
+  .step-dot.done{background:var(--good);} .step-dot.active{background:var(--accent);}
+  label{display:block;font-size:.78rem;color:var(--muted);margin-bottom:6px;letter-spacing:.02em;}
+  input[type=text],select{width:100%;background:var(--surface2);border:1px solid var(--border);border-radius:10px;color:var(--text);
+    font-family:'Sora',sans-serif;font-size:.92rem;padding:13px 14px;outline:none;transition:border-color .2s;margin-bottom:4px;}
+  input:focus,select:focus{border-color:var(--accent);}
+  .field{margin-bottom:18px;}
+  .err{color:var(--bad);font-size:.78rem;margin-top:6px;display:none;}
+  .err.show{display:block;animation:fadeIn .2s ease;}
+  .banner{font-size:.82rem;padding:12px 14px;border-radius:10px;margin-bottom:16px;display:none;line-height:1.5;}
+  .banner.show{display:block;animation:fadeIn .2s ease;}
+  .banner.bad{background:rgba(239,68,68,.08);border:1px solid rgba(239,68,68,.25);color:#fca5a5;}
+  .banner.good{background:rgba(34,197,94,.08);border:1px solid rgba(34,197,94,.25);color:#86efac;}
+  .btn{width:100%;padding:14px;border-radius:12px;border:none;font-family:'Sora',sans-serif;font-size:.92rem;font-weight:600;
+    cursor:pointer;transition:all .2s;background:linear-gradient(135deg,var(--accent),#7c3aed);color:#fff;}
+  .btn:hover:not(:disabled){transform:translateY(-1px);box-shadow:0 6px 20px rgba(99,102,241,.35);}
+  .btn:disabled{opacity:.4;cursor:not-allowed;transform:none;box-shadow:none;}
+  .link-btn{background:none;border:none;color:var(--muted);font-family:'Sora',sans-serif;font-size:.8rem;cursor:pointer;text-decoration:underline;}
+  .link-btn:disabled{opacity:.4;cursor:default;}
+  .pin-row{display:flex;gap:8px;margin-bottom:6px;}
+  .pin-box{width:100%;aspect-ratio:1;text-align:center;font-family:var(--mono);font-size:1.3rem;font-weight:600;
+    background:var(--surface2);border:1px solid var(--border);border-radius:10px;color:var(--text);outline:none;transition:border-color .2s;}
+  .pin-box:focus{border-color:var(--accent);}
+  .phone-field{display:flex;align-items:stretch;background:var(--surface2);border:1px solid var(--border);border-radius:10px;overflow:hidden;cursor:text;margin-bottom:4px;transition:border-color .2s;}
+  .phone-field:focus-within{border-color:var(--accent);}
+  .phone-field.bad{border-color:var(--bad);}
+  .phone-prefix{display:flex;align-items:center;padding:0 12px 0 14px;border-right:1px solid var(--border);color:var(--muted);
+    font-family:var(--mono);font-size:1.05rem;font-weight:600;user-select:none;-webkit-user-select:none;cursor:default;}
+  .phone-field input{flex:1;min-width:0;margin:0;padding:13px 14px;background:transparent;border:none;outline:none;color:var(--text);
+    font-family:var(--mono);font-size:1.05rem;font-weight:600;letter-spacing:.08em;}
+  .phone-field input::placeholder{color:var(--muted);opacity:.45;font-weight:400;}
+  .center-icon{font-size:2.4rem;text-align:center;margin-bottom:14px;}
+  .expiry-timer{font-family:var(--mono);font-size:.7rem;color:var(--muted);text-align:right;margin-bottom:14px;min-height:1em;}
+  .expiry-timer.warn{color:var(--amber);} .expiry-timer.danger{color:var(--bad);}
+  .cal{background:var(--surface2);border:1px solid var(--border);border-radius:12px;padding:14px 12px;margin-bottom:6px;}
+  .cal-head{text-align:center;font-weight:600;font-size:.95rem;margin-bottom:10px;}
+  .cal-grid{display:grid;grid-template-columns:repeat(7,1fr);gap:4px;}
+  .cal-dow{font-family:var(--mono);font-size:.62rem;color:var(--muted);text-align:center;padding:4px 0;text-transform:uppercase;}
+  .cal-day{aspect-ratio:1;border:1px solid transparent;border-radius:8px;background:transparent;color:var(--text);
+    font-family:'Sora',sans-serif;font-size:.85rem;cursor:pointer;transition:all .15s;}
+  .cal-day:hover{border-color:var(--accent);}
+  .cal-day.sel{background:linear-gradient(135deg,var(--accent),#7c3aed);color:#fff;font-weight:600;}
+  .picked-day{font-size:.78rem;color:var(--muted);margin-top:8px;text-align:center;min-height:1.2em;}
+  .picked-day strong{color:var(--accent2);}
+  .drop{border:1.5px dashed var(--border);border-radius:12px;padding:22px 14px;text-align:center;cursor:pointer;transition:all .2s;color:var(--muted);font-size:.84rem;line-height:1.5;}
+  .drop:hover,.drop.over{border-color:var(--accent);background:rgba(59,130,246,.06);color:var(--text);}
+  .drop .hint{font-size:.72rem;margin-top:4px;}
+  .drop.full{opacity:.5;cursor:default;}
+  .thumbs{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:10px;}
+  .thumb{position:relative;aspect-ratio:1;border-radius:10px;overflow:hidden;border:1px solid var(--border);background:var(--surface2);}
+  .thumb img{width:100%;height:100%;object-fit:cover;display:block;}
+  .thumb button{position:absolute;top:4px;right:4px;width:24px;height:24px;border-radius:50%;border:none;background:rgba(0,0,0,.7);color:#fff;cursor:pointer;font-size:.8rem;line-height:24px;}
+  .thumb .size{position:absolute;left:0;right:0;bottom:0;font-family:var(--mono);font-size:.6rem;padding:3px 5px;background:rgba(0,0,0,.6);color:#e2e8f0;}
+  @media(max-width:380px){.card{padding:26px 18px;}}
+`;
+
+// Shared browser helpers (no backticks or backslashes — this lives inside a template literal).
+const CLIENT_HELPERS = `<script>
+  function showBanner(msg, good) {
+    var b = document.getElementById('banner'); if (!b) return;
+    b.textContent = msg; b.classList.toggle('good', !!good); b.classList.toggle('bad', !good); b.classList.add('show');
+  }
+  function hideBanner() { var b = document.getElementById('banner'); if (b) b.classList.remove('show'); }
+  async function postJSON(url, body) {
+    var r = await fetch(url, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
+    try { return await r.json(); } catch (e) { return { ok: false, error: 'Unexpected server response. Please try again.' }; }
+  }
+  // Session ended / step no longer valid → show why, then reload to whatever stage the server says.
+  function endFlow(data) {
+    if (!data || !(data.locked || data.expired || data.stale)) return false;
+    showBanner(data.error || 'Please start again.', false);
+    document.querySelectorAll('button,input,select').forEach(function (el) { el.disabled = true; });
+    setTimeout(function () { location.reload(); }, 1800);
+    return true;
+  }
+  // Dropped connection (not a real error reply): retry once back online, or after 8s.
+  function retryOnReconnect(fn) {
+    showBanner("No connection — we'll retry automatically once you're back online.", false);
+    var fired = false, timer;
+    function go() {
+      if (fired) return; fired = true;
+      window.removeEventListener('online', go); clearTimeout(timer);
+      showBanner('Reconnected — retrying…', false); fn();
+    }
+    window.addEventListener('online', go);
+    timer = setTimeout(go, 8000);
+  }
+</script>`;
+
+function shell(bodyHtml, title, extraScript) {
+  return `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>${escapeHtml(title)}</title>
+  <link rel="icon" type="image/svg+xml" href="${FAVICON}"/>
+  <link href="https://fonts.googleapis.com/css2?family=Sora:wght@300;400;600;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet"/>
+  <style>${BASE_STYLE}</style>${CLIENT_HELPERS}</head><body>
+  <div class="bg-aura"></div><div class="bg-grid"></div><div class="bg-orb bg-orb-1"></div><div class="bg-orb bg-orb-2"></div>
+  <div class="wrap"><div class="card">${bodyHtml}</div></div>
+  ${extraScript || ''}
+  </body></html>`;
+}
+
+function expiryTimerScript(expiresAt) {
+  return `<script>
+    (function () {
+      var expiresAt = ${Number(expiresAt)};
+      var el = document.getElementById('expiryTimer'); if (!el) return;
+      function tick() {
+        var ms = expiresAt - Date.now();
+        if (ms <= 0) { location.reload(); return; }
+        var t = Math.floor(ms / 1000), m = Math.floor(t / 60), s = t % 60;
+        el.textContent = 'Session expires in ' + m + ':' + String(s).padStart(2, '0');
+        el.className = 'expiry-timer' + (ms < 5 * 60 * 1000 ? ' danger' : (ms < 15 * 60 * 1000 ? ' warn' : ''));
+      }
+      tick(); setInterval(tick, 1000);
+    })();
+  </script>`;
+}
+
+function stepDots(active) {
+  const order = ['contact', 'pin', 'birthday'];
+  const a = order.indexOf(active);
+  return `<div class="steps">${order.map((_, i) => `<div class="step-dot ${i < a ? 'done' : i === a ? 'active' : ''}"></div>`).join('')}</div>`;
+}
+
+function renderStage(record) {
+  if (record.stage === 'contact')  return contactPage(record);
+  if (record.stage === 'pin')      return pinPage(record);
+  if (record.stage === 'birthday') return birthdayPage(record);
+  if (record.stage === 'done')     return donePage(record);
+  return contactPage(null);
+}
+
+// ── Stage 1: name + WhatsApp number ───────────────────────────────────────────
+function contactPage(record) {
+  const prefillName  = record?.name || '';
+  const prefillPhone = record?.phone ? String(record.phone).slice(COUNTRY_CODE.length) : '';
+  const body = `
+    <div class="expiry-timer" id="expiryTimer"></div>
+    <div class="eyebrow">RoughBOOK Birthdays</div>
+    <h1>Let's get your birthday in 🎂</h1>
+    ${stepDots('contact')}
+    <div class="sub">Enter your name and WhatsApp number. We'll send you a verification code on WhatsApp.</div>
+    <div class="banner bad" id="banner"></div>
+    <div class="field">
+      <label for="name">Your name</label>
+      <input id="name" type="text" maxlength="${NAME_MAX}" autocomplete="name" placeholder="e.g. Ada Okafor" value="${escapeHtml(prefillName)}"/>
+      <div class="err" id="nameErr">Please enter your name.</div>
+    </div>
+    <div class="field">
+      <label for="phone">WhatsApp number</label>
+      <div class="phone-field" id="phoneField">
+        <span class="phone-prefix">+${COUNTRY_CODE}</span>
+        <input id="phone" type="tel" inputmode="numeric" autocomplete="tel-national" placeholder="803 123 4567"/>
+      </div>
+      <div class="err" id="phoneErr">Please enter all ${PHONE_LENGTH} digits (without the leading 0).</div>
+    </div>
+    <button class="btn" id="submitBtn">Send code</button>
+    <script>
+      var PHONE_LEN = ${PHONE_LENGTH}, CC = ${safeJson(COUNTRY_CODE)};
+      var nameIn = document.getElementById('name'), nameErr = document.getElementById('nameErr');
+      var field = document.getElementById('phoneField'), phoneIn = document.getElementById('phone'), phoneErr = document.getElementById('phoneErr');
+      var btn = document.getElementById('submitBtn');
+
+      // Whatever is typed/pasted (0803…, +234 803…, 234803…) → the 10 digits after +234.
+      function normalize(raw) {
+        var d = String(raw || '').replace(/[^0-9]/g, '');
+        if (d.indexOf(CC) === 0 && d.length > PHONE_LEN) d = d.slice(CC.length);
+        d = d.replace(/^0+/, '');
+        return d.slice(0, PHONE_LEN);
+      }
+      function format(d) { return d.slice(0, 3) + (d.length > 3 ? ' ' + d.slice(3, 6) : '') + (d.length > 6 ? ' ' + d.slice(6) : ''); }
+      function caretAfterDigit(f, n) {
+        if (n <= 0) return 0;
+        for (var i = 0, seen = 0; i < f.length; i++) if (/[0-9]/.test(f.charAt(i)) && ++seen === n) return i + 1;
+        return f.length;
+      }
+      function digits() { return phoneIn.value.replace(/[^0-9]/g, ''); }
+      function nameOk() { return nameIn.value.trim().length >= 2; }
+      function phoneOk() { return digits().length === PHONE_LEN; }
+
+      phoneIn.addEventListener('input', function () {
+        var raw = phoneIn.value, rawDigits = raw.replace(/[^0-9]/g, '');
+        var caret = phoneIn.selectionStart == null ? raw.length : phoneIn.selectionStart;
+        var left = raw.slice(0, caret).replace(/[^0-9]/g, '').length;
+        var d = normalize(raw), f = format(d);
+        phoneIn.value = f;
+        var pos = rawDigits.indexOf(d) === 0 ? caretAfterDigit(f, Math.min(left, d.length)) : f.length;
+        try { phoneIn.setSelectionRange(pos, pos); } catch (e) {}
+        if (phoneOk()) { phoneErr.classList.remove('show'); field.classList.remove('bad'); }
+      });
+      nameIn.addEventListener('input', function () { if (nameOk()) nameErr.classList.remove('show'); });
+      nameIn.addEventListener('keydown', function (e) { if (e.key === 'Enter') phoneIn.focus(); });
+      phoneIn.addEventListener('keydown', function (e) { if (e.key === 'Enter') btn.click(); });
+      field.addEventListener('mousedown', function (e) { if (e.target !== phoneIn) { e.preventDefault(); phoneIn.focus(); } });
+
+      var PREFILL = ${safeJson(prefillPhone)};
+      if (PREFILL) phoneIn.value = format(normalize(PREFILL));
+      (nameIn.value ? phoneIn : nameIn).focus();
+
+      async function attemptSend() {
+        btn.disabled = true; btn.textContent = 'Sending…';
+        try {
+          var data = await postJSON('/api/contact', { name: nameIn.value.trim(), phone: digits() });
+          if (data.ok) { location.reload(); return; }
+          if (endFlow(data)) return;
+          showBanner(data.error || 'Something went wrong. Please try again.', false);
+          btn.disabled = false; btn.textContent = 'Send code';
+        } catch (e) { retryOnReconnect(attemptSend); }
+      }
+
+      btn.addEventListener('click', function () {
+        hideBanner();
+        var ok = true;
+        if (!nameOk()) { nameErr.classList.add('show'); ok = false; }
+        if (!phoneOk()) { phoneErr.classList.add('show'); field.classList.add('bad'); ok = false; }
+        if (!ok) return;
+        attemptSend();
+      });
+    </script>`;
+  return shell(body, 'RoughBOOK — Birthday', record ? expiryTimerScript(record.expiresAt) : '');
+}
+
+// ── Stage 2: code ─────────────────────────────────────────────────────────────
+function pinPage(record) {
+  const boxes = Array.from({ length: PIN_LENGTH }, () => `<input class="pin-box" maxlength="1" inputmode="numeric" pattern="[0-9]*"/>`).join('');
+  const body = `
+    <div class="expiry-timer" id="expiryTimer"></div>
+    <div class="eyebrow">RoughBOOK Birthdays</div>
+    <h1>Enter your code</h1>
+    ${stepDots('pin')}
+    <div class="sub">We've sent a ${PIN_LENGTH}-digit code to <strong>${escapeHtml(formatPhone(record.phone))}</strong> on WhatsApp.</div>
+    <div class="banner bad" id="banner"></div>
+    <div class="pin-row">${boxes}</div>
+    <div class="err" id="pinErr" style="text-align:center;margin-bottom:14px;">Please enter all ${PIN_LENGTH} digits.</div>
+    <button class="btn" id="submitBtn">Verify code</button>
+    <div style="text-align:center;margin-top:14px;"><button type="button" class="link-btn" id="backBtn">Wrong number or no code? Go back</button></div>
+    <script>
+      var PIN_LEN = ${PIN_LENGTH};
+      var boxes = Array.prototype.slice.call(document.querySelectorAll('.pin-box'));
+      var pinErr = document.getElementById('pinErr'), btn = document.getElementById('submitBtn'), backBtn = document.getElementById('backBtn');
+      var verifying = false;
+
+      function code() { return boxes.map(function (b) { return b.value; }).join(''); }
+      function maybeAuto() { if (!verifying && code().length === PIN_LEN) { pinErr.classList.remove('show'); attemptVerify(); } }
+
+      boxes.forEach(function (el, i) {
+        el.addEventListener('input', function () {
+          el.value = el.value.replace(/[^0-9]/g, '').slice(0, 1);
+          if (el.value && i < boxes.length - 1) boxes[i + 1].focus();
+          maybeAuto();
+        });
+        el.addEventListener('keydown', function (e) { if (e.key === 'Backspace' && !el.value && i > 0) boxes[i - 1].focus(); });
+        el.addEventListener('paste', function (e) {
+          e.preventDefault();
+          var d = (e.clipboardData.getData('text') || '').replace(/[^0-9]/g, '').split('');
+          boxes.forEach(function (b, j) { b.value = d[j] || ''; });
+          (boxes[Math.min(d.length, boxes.length) - 1] || boxes[0]).focus();
+          maybeAuto();
+        });
+      });
+
+      async function attemptVerify() {
+        verifying = true; btn.disabled = true; btn.textContent = 'Verifying…';
+        try {
+          var data = await postJSON('/api/verify', { code: code() });
+          if (data.ok) { location.reload(); return; }
+          if (endFlow(data)) return;
+          showBanner(data.error || 'Incorrect code, try again.', false);
+          boxes.forEach(function (b) { b.value = ''; }); boxes[0].focus();
+          btn.disabled = false; btn.textContent = 'Verify code'; verifying = false;
+        } catch (e) { verifying = false; retryOnReconnect(attemptVerify); }
+      }
+
+      btn.addEventListener('click', function () {
+        hideBanner();
+        if (code().length !== PIN_LEN) { pinErr.classList.add('show'); return; }
+        attemptVerify();
+      });
+
+      async function attemptBack() {
+        backBtn.disabled = true;
+        try {
+          var data = await postJSON('/api/back', {});
+          if (data.ok) { location.reload(); return; }
+          if (endFlow(data)) return;
+          showBanner(data.error || 'Something went wrong. Please try again.', false);
+          backBtn.disabled = false;
+        } catch (e) { backBtn.disabled = false; retryOnReconnect(attemptBack); }
+      }
+      backBtn.addEventListener('click', function () { hideBanner(); attemptBack(); });
+      boxes[0].focus();
+    </script>`;
+  return shell(body, 'RoughBOOK — Enter Code', expiryTimerScript(record.expiresAt));
+}
+
+// ── Stage 3: calendar (that month only) + dropdown + images ──────────────────
+function birthdayPage(record) {
+  const { month, year } = record.calendar;
+  const items     = record.items || [];
+  const dim       = daysInMonth(year, month);
+  const firstDow  = new Date(Date.UTC(year, month - 1, 1)).getUTCDay();
+  const monthName = MONTH_NAMES[month - 1];
+
+  let cells = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'].map(d => `<div class="cal-dow">${d}</div>`).join('');
+  for (let i = 0; i < firstDow; i++) cells += '<div></div>';
+  for (let d = 1; d <= dim; d++) cells += `<button type="button" class="cal-day" data-day="${d}">${d}</button>`;
+
+  const dropdown = items.length ? `
+    <div class="field">
+      <label for="selection">${escapeHtml(DROPDOWN_LABEL)}</label>
+      <select id="selection">
+        <option value="">Select…</option>
+        ${items.map(it => `<option value="${escapeHtml(it)}">${escapeHtml(it)}</option>`).join('')}
+      </select>
+    </div>` : '';
+
+  const body = `
+    <div class="expiry-timer" id="expiryTimer"></div>
+    <div class="eyebrow">RoughBOOK Birthdays</div>
+    <h1>Pick your birthday</h1>
+    ${stepDots('birthday')}
+    <div class="sub">Hi <strong>${escapeHtml(record.name)}</strong> — tap your day in ${escapeHtml(monthName)}, then add your photo${MAX_IMAGES > 1 ? 's' : ''}.</div>
+    <div class="banner bad" id="banner"></div>
+    <div class="field">
+      <div class="cal">
+        <div class="cal-head">${escapeHtml(monthName)} ${year}</div>
+        <div class="cal-grid" id="calGrid">${cells}</div>
+      </div>
+      <div class="picked-day" id="pickedDay">No day selected yet</div>
+    </div>
+    ${dropdown}
+    <div class="field">
+      <label>Photo${MAX_IMAGES > 1 ? 's' : ''}</label>
+      <div class="drop" id="drop" role="button" tabindex="0">
+        <div>📷 Drop image${MAX_IMAGES > 1 ? 's' : ''} here or <span style="color:var(--accent2);text-decoration:underline;">browse</span></div>
+        <div class="hint">${EXT_LIST} · up to ${MAX_MB} MB each · max ${MAX_IMAGES}</div>
+      </div>
+      <input type="file" id="fileIn" accept="${ALLOWED_EXT.join(',')},${ALLOWED_MIME.join(',')}" ${MAX_IMAGES > 1 ? 'multiple' : ''} hidden/>
+      <div class="thumbs" id="thumbs"></div>
+    </div>
+    <button class="btn" id="submitBtn" disabled>Submit</button>
+    <script>
+      var MONTH_NAME = ${safeJson(monthName)};
+      var MAX_IMAGES = ${MAX_IMAGES}, MIN_IMAGES = ${MIN_IMAGES}, MAX_BYTES = ${MAX_IMAGE_BYTES}, MAX_MB = ${MAX_MB};
+      var ALLOWED_EXT = ${safeJson(ALLOWED_EXT)}, ALLOWED_MIME = ${safeJson(ALLOWED_MIME)};
+      var sel = document.getElementById('selection');
+      var btn = document.getElementById('submitBtn');
+      var drop = document.getElementById('drop'), fileIn = document.getElementById('fileIn'), thumbs = document.getElementById('thumbs');
+      var pickedDayEl = document.getElementById('pickedDay');
+      var day = null, picked = [];
+
+      function ordinal(n) { var s = ['th','st','nd','rd'], v = n % 100; return n + (s[(v - 20) % 10] || s[v] || s[0]); }
+      function checkValid() { btn.disabled = !(day && (!sel || sel.value) && picked.length >= MIN_IMAGES); }
+
+      document.getElementById('calGrid').addEventListener('click', function (e) {
+        var b = e.target.closest('.cal-day'); if (!b) return;
+        document.querySelectorAll('.cal-day.sel').forEach(function (x) { x.classList.remove('sel'); });
+        b.classList.add('sel');
+        day = Number(b.getAttribute('data-day'));
+        pickedDayEl.innerHTML = 'Selected: <strong>' + ordinal(day) + ' ' + MONTH_NAME + '</strong>';
+        checkValid();
+      });
+      if (sel) sel.addEventListener('change', checkValid);
+
+      function sizeLabel(n) { return n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB'; }
+
+      function addFiles(list) {
+        var problems = [];
+        Array.prototype.forEach.call(list, function (f) {
+          var m = f.name.match(/[.][^.]+$/), ext = m ? m[0].toLowerCase() : '';
+          if (ALLOWED_EXT.indexOf(ext) < 0 || (f.type && ALLOWED_MIME.indexOf(f.type) < 0)) { problems.push(f.name + ' is not a JPG, PNG or WebP image'); return; }
+          if (f.size > MAX_BYTES) { problems.push(f.name + ' is larger than ' + MAX_MB + ' MB'); return; }
+          if (picked.length >= MAX_IMAGES) { problems.push('Only ' + MAX_IMAGES + ' image' + (MAX_IMAGES === 1 ? '' : 's') + ' allowed'); return; }
+          picked.push({ file: f, url: URL.createObjectURL(f) });
+        });
+        if (problems.length) showBanner(problems.filter(function (p, i) { return problems.indexOf(p) === i; }).join('. ') + '.', false);
+        else hideBanner();
+        render();
+      }
+
+      function render() {
+        thumbs.innerHTML = '';
+        picked.forEach(function (p, i) {
+          var d = document.createElement('div'); d.className = 'thumb';
+          var img = document.createElement('img'); img.src = p.url; img.alt = '';
+          var x = document.createElement('button'); x.type = 'button'; x.textContent = '✕'; x.setAttribute('aria-label', 'Remove image');
+          x.addEventListener('click', function () { URL.revokeObjectURL(p.url); picked.splice(i, 1); render(); });
+          var s = document.createElement('div'); s.className = 'size'; s.textContent = sizeLabel(p.file.size);
+          d.appendChild(img); d.appendChild(x); d.appendChild(s); thumbs.appendChild(d);
+        });
+        drop.classList.toggle('full', picked.length >= MAX_IMAGES);
+        checkValid();
+      }
+
+      function openPicker() { if (picked.length < MAX_IMAGES) fileIn.click(); }
+      drop.addEventListener('click', openPicker);
+      drop.addEventListener('keydown', function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openPicker(); } });
+      fileIn.addEventListener('change', function () { addFiles(fileIn.files); fileIn.value = ''; });
+      ['dragenter', 'dragover'].forEach(function (t) { drop.addEventListener(t, function (e) { e.preventDefault(); drop.classList.add('over'); }); });
+      ['dragleave', 'drop'].forEach(function (t) { drop.addEventListener(t, function (e) { e.preventDefault(); drop.classList.remove('over'); }); });
+      drop.addEventListener('drop', function (e) { if (e.dataTransfer && e.dataTransfer.files) addFiles(e.dataTransfer.files); });
+      // Stop a missed drop from navigating the page away to the image.
+      window.addEventListener('dragover', function (e) { e.preventDefault(); });
+      window.addEventListener('drop', function (e) { e.preventDefault(); });
+
+      // XHR (not fetch) so a progress percentage can be shown on slow connections.
+      function upload(fd, onProgress) {
+        return new Promise(function (resolve, reject) {
+          var x = new XMLHttpRequest();
+          x.open('POST', '/api/submit');
+          x.withCredentials = true;
+          x.upload.onprogress = function (e) { if (e.lengthComputable) onProgress(Math.round(e.loaded / e.total * 100)); };
+          x.onload = function () { try { resolve(JSON.parse(x.responseText)); } catch (e) { resolve({ ok: false, error: x.status === 413 ? 'Upload too large.' : 'Unexpected server response. Please try again.' }); } };
+          x.onerror = function () { reject(new Error('network')); };
+          x.send(fd);
+        });
+      }
+
+      async function attemptSubmit() {
+        btn.disabled = true; btn.textContent = 'Uploading… 0%';
+        var fd = new FormData();
+        fd.append('day', String(day));
+        if (sel) fd.append('selection', sel.value);
+        picked.forEach(function (p) { fd.append('images', p.file, p.file.name); });
+        try {
+          var data = await upload(fd, function (pct) { btn.textContent = pct < 100 ? 'Uploading… ' + pct + '%' : 'Submitting…'; });
+          if (data.ok) { location.reload(); return; }
+          if (endFlow(data)) return;
+          showBanner(data.error || 'Something went wrong. Please try again.', false);
+          btn.textContent = 'Submit'; checkValid();
+        } catch (e) { retryOnReconnect(attemptSubmit); }
+      }
+      btn.addEventListener('click', function () { hideBanner(); attemptSubmit(); });
+    </script>`;
+  return shell(body, 'RoughBOOK — Your Birthday', expiryTimerScript(record.expiresAt));
+}
+
+// ── Stage 4: done ─────────────────────────────────────────────────────────────
+function donePage(record) {
+  const { month } = record.calendar;
+  const day = record.submitted?.day;
+  const body = `
+    <div class="center-icon">🎉</div>
+    <h1 style="text-align:center;">Thanks, ${escapeHtml(record.name)}!</h1>
+    <div class="sub" style="text-align:center;">Your birthday${day ? ` (<strong>${day} ${escapeHtml(MONTH_NAMES[month - 1])}</strong>)` : ''} has been submitted. We'll be ready to celebrate with you.</div>
+    <div class="banner bad" id="banner"></div>
+    <div style="text-align:center;"><button type="button" class="link-btn" id="againBtn">Submit for someone else</button></div>
+    <script>
+      document.getElementById('againBtn').addEventListener('click', async function () {
+        this.disabled = true;
+        try { await postJSON('/api/reset', {}); location.reload(); }
+        catch (e) { this.disabled = false; showBanner('No connection. Please try again.', false); }
+      });
+    </script>`;
+  return shell(body, 'RoughBOOK — Submitted');
+}
