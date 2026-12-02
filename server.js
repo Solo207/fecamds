@@ -1,4 +1,4 @@
-// ── RoughBOOK Birthday server ─────────────────────────────────────────────────
+// ── FECAMDS BIRTHDAY server ─────────────────────────────────────────────────
 // npm install express cookie-parser multer   ← run once (needs Node 18+: built-in fetch/FormData/Blob)
 //
 // Flow:
@@ -34,6 +34,7 @@ const MAX_PHONE_CHANGES = 3;              // session is reset after this many "g
 const COUNTRY_CODE      = '234';          // fixed +234 shown in front of the number box
 const PHONE_LENGTH      = 10;             // digits typed after +234 (no leading 0)
 const NAME_MAX          = 60;
+const POSITION_MAX      = 100;            // optional "position held" answer
 
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB per image
 const MIN_IMAGES      = 1;
@@ -133,6 +134,43 @@ function parseMonth(v) {
 function parseYear(v) {
   const y = parseInt(String(v ?? '').trim(), 10);
   return y >= 1900 && y <= 2200 ? y : null;
+}
+
+// Accepts every reasonable shape n8n might send for "months and their years":
+//   { month: "February", year: 2028 }                                   (single)
+//   { month: ["February","March"], year: [2028, 2028] }                 (parallel lists)
+//   { month: {a:"February", b:"March"}, year: {a:2028, b:2028} }        (parallel objects, by key)
+//   { month: {February: 2028, March: 2029} }                            (month name → year)
+//   { month: [{month:"February", year:2028}, ...] }  or  { months: [...] }  (list of objects)
+// One year next to several months applies to all of them. Order is kept; duplicates dropped.
+function parseCalendars(d) {
+  if (!d || typeof d !== 'object') return [];
+  const rawMonth = d.months ?? d.month ?? d.calendar ?? d.calendars;
+  const rawYear  = d.years ?? d.year;
+  const isObj = v => v !== null && typeof v === 'object';
+  const entries = v => Array.isArray(v) ? v.map((x, i) => [String(i), x]) : isObj(v) ? Object.entries(v) : null;
+  const pairs = [];
+  const push = (m, y) => {
+    const month = parseMonth(m), year = parseYear(isObj(y) ? (y.year ?? y.value) : y);
+    if (month && year && !pairs.some(p => p.month === month && p.year === year)) pairs.push({ month, year });
+  };
+
+  const mEntries = entries(rawMonth);
+  if (!mEntries) { push(rawMonth, rawYear); return pairs; }
+
+  const yEntries = entries(rawYear);
+  const yByKey   = yEntries ? new Map(yEntries) : null;
+  mEntries.forEach(([key, m], i) => {
+    if (isObj(m)) { push(m.month ?? m.name ?? m.label, m.year ?? (yEntries ? (yByKey.get(key) ?? yEntries[i]?.[1]) : rawYear)); return; }
+    if (!Array.isArray(rawMonth) && /^\D/.test(key) && parseMonth(key) && parseYear(m)) { push(key, m); return; } // { February: 2028 }
+    push(m, yEntries ? (yByKey.has(key) ? yByKey.get(key) : yEntries[i]?.[1]) : rawYear);
+  });
+  return pairs.slice(0, 24);
+}
+
+// Older saved sessions stored a single { month, year }.
+function calendarsOf(record) {
+  return record.calendars || (record.calendar ? [record.calendar] : []);
 }
 
 // Leap years are handled automatically: day 0 of the next month is the last day of this one.
@@ -293,11 +331,10 @@ app.post('/api/verify', requireStage('pin'), async (req, res) => {
   if (!result.reachable) return res.status(502).json({ ok: false, error: 'Could not reach the verification service. Please try again.' });
 
   const d     = result.data && typeof result.data === 'object' ? result.data : null;
-  const month = parseMonth(d?.month);
-  const year  = parseYear(d?.year);
+  const calendars = parseCalendars(d);
 
-  if (!infoText(d) && month && year) {
-    record.calendar = { month, year };
+  if (!infoText(d) && calendars.length) {
+    record.calendars = calendars;
     record.items    = normalizeItems(d.items ?? d.options ?? d.list);
     record.stage    = 'birthday';
     record.attempts = 0;
@@ -335,10 +372,15 @@ app.post('/api/back', requireStage('pin'), (req, res) => {
 app.post('/api/submit', requireStage('birthday'), receiveImages, async (req, res) => {
   const { record } = req.bday;
   const files = req.files || [];
-  const { month, year } = record.calendar;
+  const month = parseInt(req.body?.month, 10);
+  const year  = parseInt(req.body?.year, 10);
+  if (!calendarsOf(record).some(c => c.month === month && c.year === year)) return res.status(400).json({ ok: false, error: 'Please pick a day on the calendar.' });
 
   const day = parseInt(req.body?.day, 10);
   if (!(day >= 1 && day <= daysInMonth(year, month))) return res.status(400).json({ ok: false, error: 'Please pick a day on the calendar.' });
+
+  const position = String(req.body?.position || '').trim().replace(/\s+/g, ' ');
+  if (position.length > POSITION_MAX) return res.status(400).json({ ok: false, error: `Position must be ${POSITION_MAX} characters or fewer.` });
 
   let selection = null;
   if (record.items?.length) {
@@ -361,6 +403,7 @@ app.post('/api/submit', requireStage('birthday'), receiveImages, async (req, res
   form.append('year', String(year));
   form.append('date', `${year}-${pad(month)}-${pad(day)}`);
   if (selection !== null) form.append('selection', selection);
+  form.append('position', position); // optional — empty string when left blank
   form.append('image_count', String(files.length));
   form.append('submitted_at', new Date().toISOString());
   files.forEach((f, i) => form.append(`image_${i + 1}`, new Blob([f.buffer], { type: sniffed[i] }), safeFileName(f.originalname, i, sniffed[i])));
@@ -376,7 +419,7 @@ app.post('/api/submit', requireStage('birthday'), receiveImages, async (req, res
   }
 
   record.stage = 'done';
-  record.submitted = { day, selection };
+  record.submitted = { day, month, year, selection };
   persist();
   res.json({ ok: true });
 });
@@ -387,33 +430,33 @@ app.post('/api/reset', (req, res) => {
   res.json({ ok: true });
 });
 
-app.get('/health', (req, res) => res.json({ status: 'ok', service: 'RoughBOOK Birthday' }));
+app.get('/health', (req, res) => res.json({ status: 'ok', service: 'FECAMDS BIRTHDAY' }));
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => console.log(`Birthday server running on port ${PORT}`));
 
 // ── Page shell ────────────────────────────────────────────────────────────────
-const FAVICON = `data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%23090b18'/><rect x='8' y='14' width='16' height='11' rx='2' fill='none' stroke='%233b82f6' stroke-width='2'/><line x1='16' y1='14' x2='16' y2='9' stroke='%23f59e0b' stroke-width='2' stroke-linecap='round'/><circle cx='16' cy='7.5' r='1.6' fill='%23f59e0b'/></svg>`;
+const FAVICON = `data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%23000000'/><rect x='8' y='14' width='16' height='11' rx='2' fill='none' stroke='%23FFD400' stroke-width='2'/><line x1='16' y1='14' x2='16' y2='9' stroke='%23ffffff' stroke-width='2' stroke-linecap='round'/><circle cx='16' cy='7.5' r='1.6' fill='%23ffffff'/></svg>`;
 
 const BASE_STYLE = `
   *,*::before,*::after{box-sizing:border-box;margin:0;padding:0;}
   :root{
-    --bg:#090b18;--surface:#0d1626;--surface2:#121d30;--border:#1e2d45;
-    --accent:#3b82f6;--accent2:#60a5fa;--good:#22c55e;--bad:#ef4444;
-    --amber:#f59e0b;--text:#e2e8f0;--muted:#64748b;--mono:'JetBrains Mono',monospace;
+    --bg:#000000;--surface:#0c0c0c;--surface2:#171717;--border:#2b2b2b;
+    --accent:#FFD400;--accent2:#FFE45C;--good:#22c55e;--bad:#ef4444;
+    --amber:#FFD400;--text:#ffffff;--muted:#9a9a9a;--mono:'JetBrains Mono',monospace;
   }
   body{background:var(--bg);color:var(--text);font-family:'Sora',sans-serif;min-height:100vh;margin:0;overflow-x:hidden;}
   .bg-aura{position:fixed;inset:-25%;z-index:0;pointer-events:none;opacity:.9;
-    background:conic-gradient(from 0deg at 50% 50%,rgba(59,130,246,.24),rgba(20,184,166,.18),rgba(124,58,237,.24),rgba(59,130,246,.18),rgba(20,184,166,.20),rgba(59,130,246,.24));
+    background:conic-gradient(from 0deg at 50% 50%,rgba(255,212,0,.20),rgba(255,255,255,.05),rgba(255,212,0,.14),rgba(255,255,255,.04),rgba(255,212,0,.18),rgba(255,212,0,.20));
     filter:blur(65px);animation:auraSpin 20s linear infinite;}
   @keyframes auraSpin{to{transform:rotate(360deg);}}
   .bg-grid{position:fixed;inset:0;z-index:0;pointer-events:none;
-    background-image:linear-gradient(rgba(99,102,241,.11) 1px,transparent 1px),linear-gradient(90deg,rgba(99,102,241,.11) 1px,transparent 1px);
+    background-image:linear-gradient(rgba(255,212,0,.07) 1px,transparent 1px),linear-gradient(90deg,rgba(255,212,0,.07) 1px,transparent 1px);
     background-size:44px 44px;animation:gridPulse 4s ease-in-out infinite;}
   @keyframes gridPulse{0%,100%{opacity:.55;}50%{opacity:1;}}
   .bg-orb{position:fixed;border-radius:50%;pointer-events:none;z-index:0;filter:blur(60px);}
-  .bg-orb-1{width:600px;height:600px;top:-160px;right:-120px;background:radial-gradient(circle,rgba(99,102,241,.32) 0%,transparent 70%);animation:orbFloat 7s ease-in-out infinite;}
-  .bg-orb-2{width:480px;height:480px;bottom:5%;left:-120px;background:radial-gradient(circle,rgba(20,184,166,.28) 0%,transparent 70%);animation:orbFloat 9s ease-in-out infinite reverse;}
+  .bg-orb-1{width:600px;height:600px;top:-160px;right:-120px;background:radial-gradient(circle,rgba(255,212,0,.20) 0%,transparent 70%);animation:orbFloat 7s ease-in-out infinite;}
+  .bg-orb-2{width:480px;height:480px;bottom:5%;left:-120px;background:radial-gradient(circle,rgba(255,255,255,.07) 0%,transparent 70%);animation:orbFloat 9s ease-in-out infinite reverse;}
   @keyframes orbFloat{0%,100%{transform:translateY(0) scale(1);}50%{transform:translateY(-50px) scale(1.1);}}
   .wrap{max-width:440px;margin:0 auto;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px 16px;position:relative;z-index:1;}
   .card{background:var(--surface);border:1px solid var(--border);border-radius:18px;padding:32px 26px;width:100%;animation:slideIn .35s cubic-bezier(.4,0,.2,1);}
@@ -425,7 +468,7 @@ const BASE_STYLE = `
   .sub strong{color:var(--text);}
   .steps{display:flex;gap:6px;margin-bottom:22px;}
   .step-dot{height:3px;flex:1;border-radius:2px;background:var(--border);}
-  .step-dot.done{background:var(--good);} .step-dot.active{background:var(--accent);}
+  .step-dot.done{background:#fff;} .step-dot.active{background:var(--accent);}
   label{display:block;font-size:.78rem;color:var(--muted);margin-bottom:6px;letter-spacing:.02em;}
   input[type=text],select{width:100%;background:var(--surface2);border:1px solid var(--border);border-radius:10px;color:var(--text);
     font-family:'Sora',sans-serif;font-size:.92rem;padding:13px 14px;outline:none;transition:border-color .2s;margin-bottom:4px;}
@@ -438,8 +481,8 @@ const BASE_STYLE = `
   .banner.bad{background:rgba(239,68,68,.08);border:1px solid rgba(239,68,68,.25);color:#fca5a5;}
   .banner.good{background:rgba(34,197,94,.08);border:1px solid rgba(34,197,94,.25);color:#86efac;}
   .btn{width:100%;padding:14px;border-radius:12px;border:none;font-family:'Sora',sans-serif;font-size:.92rem;font-weight:600;
-    cursor:pointer;transition:all .2s;background:linear-gradient(135deg,var(--accent),#7c3aed);color:#fff;}
-  .btn:hover:not(:disabled){transform:translateY(-1px);box-shadow:0 6px 20px rgba(99,102,241,.35);}
+    cursor:pointer;transition:all .2s;background:var(--accent);color:#000;}
+  .btn:hover:not(:disabled){transform:translateY(-1px);box-shadow:0 6px 20px rgba(255,212,0,.30);}
   .btn:disabled{opacity:.4;cursor:not-allowed;transform:none;box-shadow:none;}
   .link-btn{background:none;border:none;color:var(--muted);font-family:'Sora',sans-serif;font-size:.8rem;cursor:pointer;text-decoration:underline;}
   .link-btn:disabled{opacity:.4;cursor:default;}
@@ -465,11 +508,22 @@ const BASE_STYLE = `
   .cal-day{aspect-ratio:1;border:1px solid transparent;border-radius:8px;background:transparent;color:var(--text);
     font-family:'Sora',sans-serif;font-size:.85rem;cursor:pointer;transition:all .15s;}
   .cal-day:hover{border-color:var(--accent);}
-  .cal-day.sel{background:linear-gradient(135deg,var(--accent),#7c3aed);color:#fff;font-weight:600;}
+  .cal-day.sel{background:var(--accent);color:#000;font-weight:700;}
+  .cal-month + .cal-month{border-top:1px solid var(--border);margin-top:8px;padding-top:8px;}
+  .cal-month:not(.open) .cal-grid{display:none;}
+  .cal-month.open .cal-grid{animation:fadeIn .2s ease;}
+  .cal-toggle{width:100%;display:flex;align-items:center;gap:10px;background:none;border:none;color:var(--text);font-family:'Sora',sans-serif;
+    font-size:.95rem;font-weight:600;padding:8px 2px;cursor:pointer;text-align:left;}
+  .cal-month.open .cal-toggle{margin-bottom:6px;}
+  .cal-title{flex:1;}
+  .cal-pick{display:none;font-family:var(--mono);font-size:.68rem;font-weight:600;color:#000;background:var(--accent);border-radius:6px;padding:2px 8px;}
+  .cal-month.has-pick .cal-pick{display:inline-block;}
+  .cal-chev{color:var(--accent);font-size:.8rem;transition:transform .2s;}
+  .cal-month.open .cal-chev{transform:rotate(180deg);}
   .picked-day{font-size:.78rem;color:var(--muted);margin-top:8px;text-align:center;min-height:1.2em;}
   .picked-day strong{color:var(--accent2);}
   .drop{border:1.5px dashed var(--border);border-radius:12px;padding:22px 14px;text-align:center;cursor:pointer;transition:all .2s;color:var(--muted);font-size:.84rem;line-height:1.5;}
-  .drop:hover,.drop.over{border-color:var(--accent);background:rgba(59,130,246,.06);color:var(--text);}
+  .drop:hover,.drop.over{border-color:var(--accent);background:rgba(255,212,0,.07);color:var(--text);}
   .drop .hint{font-size:.72rem;margin-top:4px;}
   .drop.full{opacity:.5;cursor:default;}
   .thumbs{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:10px;}
@@ -563,7 +617,7 @@ function contactPage(record) {
   const prefillPhone = record?.phone ? String(record.phone).slice(COUNTRY_CODE.length) : '';
   const body = `
     <div class="expiry-timer" id="expiryTimer"></div>
-    <div class="eyebrow">RoughBOOK Birthdays</div>
+    <div class="eyebrow">FECAMDS BIRTHDAY</div>
     <h1>Let's get your birthday in 🎂</h1>
     ${stepDots('contact')}
     <div class="sub">Enter your name and WhatsApp number. We'll send you a verification code on WhatsApp.</div>
@@ -644,7 +698,7 @@ function contactPage(record) {
         attemptSend();
       });
     </script>`;
-  return shell(body, 'RoughBOOK — Birthday', record ? expiryTimerScript(record.expiresAt) : '');
+  return shell(body, 'FECAMDS BIRTHDAY', record ? expiryTimerScript(record.expiresAt) : '');
 }
 
 // ── Stage 2: code ─────────────────────────────────────────────────────────────
@@ -652,7 +706,7 @@ function pinPage(record) {
   const boxes = Array.from({ length: PIN_LENGTH }, () => `<input class="pin-box" maxlength="1" inputmode="numeric" pattern="[0-9]*"/>`).join('');
   const body = `
     <div class="expiry-timer" id="expiryTimer"></div>
-    <div class="eyebrow">RoughBOOK Birthdays</div>
+    <div class="eyebrow">FECAMDS BIRTHDAY</div>
     <h1>Enter your code</h1>
     ${stepDots('pin')}
     <div class="sub">We've sent a ${PIN_LENGTH}-digit code to <strong>${escapeHtml(formatPhone(record.phone))}</strong> on WhatsApp.</div>
@@ -717,20 +771,30 @@ function pinPage(record) {
       backBtn.addEventListener('click', function () { hideBanner(); attemptBack(); });
       boxes[0].focus();
     </script>`;
-  return shell(body, 'RoughBOOK — Enter Code', expiryTimerScript(record.expiresAt));
+  return shell(body, 'FECAMDS BIRTHDAY — Enter Code', expiryTimerScript(record.expiresAt));
 }
 
 // ── Stage 3: calendar (that month only) + dropdown + images ──────────────────
 function birthdayPage(record) {
-  const { month, year } = record.calendar;
+  const calendars = calendarsOf(record);
   const items     = record.items || [];
-  const dim       = daysInMonth(year, month);
-  const firstDow  = new Date(Date.UTC(year, month - 1, 1)).getUTCDay();
-  const monthName = MONTH_NAMES[month - 1];
+  const multi     = calendars.length > 1;
 
-  let cells = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'].map(d => `<div class="cal-dow">${d}</div>`).join('');
-  for (let i = 0; i < firstDow; i++) cells += '<div></div>';
-  for (let d = 1; d <= dim; d++) cells += `<button type="button" class="cal-day" data-day="${d}">${d}</button>`;
+  // One block per month. With several months each is a collapsible row (first one open);
+  // with a single month it is just shown, as before.
+  const monthBlocks = calendars.map((c, idx) => {
+    const dim      = daysInMonth(c.year, c.month);
+    const firstDow = new Date(Date.UTC(c.year, c.month - 1, 1)).getUTCDay();
+    const name     = MONTH_NAMES[c.month - 1];
+    const open     = idx === 0;
+    let cells = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'].map(d => `<div class="cal-dow">${d}</div>`).join('');
+    for (let i = 0; i < firstDow; i++) cells += '<div></div>';
+    for (let d = 1; d <= dim; d++) cells += `<button type="button" class="cal-day" data-day="${d}">${d}</button>`;
+    const head = multi
+      ? `<button type="button" class="cal-toggle" aria-expanded="${open}"><span class="cal-title">${escapeHtml(name)} ${c.year}</span><span class="cal-pick"></span><span class="cal-chev">▾</span></button>`
+      : `<div class="cal-head">${escapeHtml(name)} ${c.year}</div>`;
+    return `<div class="cal-month${open ? ' open' : ''}" data-month="${c.month}" data-year="${c.year}" data-name="${escapeHtml(name)}">${head}<div class="cal-grid">${cells}</div></div>`;
+  }).join('');
 
   const dropdown = items.length ? `
     <div class="field">
@@ -743,19 +807,20 @@ function birthdayPage(record) {
 
   const body = `
     <div class="expiry-timer" id="expiryTimer"></div>
-    <div class="eyebrow">RoughBOOK Birthdays</div>
+    <div class="eyebrow">FECAMDS BIRTHDAY</div>
     <h1>Pick your birthday</h1>
     ${stepDots('birthday')}
-    <div class="sub">Hi <strong>${escapeHtml(record.name)}</strong> — tap your day in ${escapeHtml(monthName)}, then add your photo${MAX_IMAGES > 1 ? 's' : ''}.</div>
+    <div class="sub">Hi <strong>${escapeHtml(record.name)}</strong> — ${multi ? 'tap a month to open it, then tap your day' : 'tap your day in ' + escapeHtml(MONTH_NAMES[calendars[0].month - 1])}, then add your photo${MAX_IMAGES > 1 ? 's' : ''}.</div>
     <div class="banner bad" id="banner"></div>
     <div class="field">
-      <div class="cal">
-        <div class="cal-head">${escapeHtml(monthName)} ${year}</div>
-        <div class="cal-grid" id="calGrid">${cells}</div>
-      </div>
+      <div class="cal" id="calBox">${monthBlocks}</div>
       <div class="picked-day" id="pickedDay">No day selected yet</div>
     </div>
     ${dropdown}
+    <div class="field">
+      <label for="position">Are you currently holding any position? <span style="opacity:.7;">(optional)</span></label>
+      <input id="position" type="text" maxlength="${POSITION_MAX}" autocomplete="off" placeholder="e.g. Class rep — leave blank if none"/>
+    </div>
     <div class="field">
       <label>Photo${MAX_IMAGES > 1 ? 's' : ''}</label>
       <div class="drop" id="drop" role="button" tabindex="0">
@@ -767,24 +832,45 @@ function birthdayPage(record) {
     </div>
     <button class="btn" id="submitBtn" disabled>Submit</button>
     <script>
-      var MONTH_NAME = ${safeJson(monthName)};
       var MAX_IMAGES = ${MAX_IMAGES}, MIN_IMAGES = ${MIN_IMAGES}, MAX_BYTES = ${MAX_IMAGE_BYTES}, MAX_MB = ${MAX_MB};
       var ALLOWED_EXT = ${safeJson(ALLOWED_EXT)}, ALLOWED_MIME = ${safeJson(ALLOWED_MIME)};
       var sel = document.getElementById('selection');
+      var posIn = document.getElementById('position');
       var btn = document.getElementById('submitBtn');
       var drop = document.getElementById('drop'), fileIn = document.getElementById('fileIn'), thumbs = document.getElementById('thumbs');
       var pickedDayEl = document.getElementById('pickedDay');
-      var day = null, picked = [];
+      var day = null, chosen = null, picked = [];
+      var months = Array.prototype.slice.call(document.querySelectorAll('.cal-month'));
 
       function ordinal(n) { var s = ['th','st','nd','rd'], v = n % 100; return n + (s[(v - 20) % 10] || s[v] || s[0]); }
-      function checkValid() { btn.disabled = !(day && (!sel || sel.value) && picked.length >= MIN_IMAGES); }
+      function checkValid() { btn.disabled = !(day && chosen && (!sel || sel.value) && picked.length >= MIN_IMAGES); }
 
-      document.getElementById('calGrid').addEventListener('click', function (e) {
+      // Several months: tapping a month header opens it and closes the others.
+      function setOpen(m, open) {
+        m.classList.toggle('open', open);
+        var t = m.querySelector('.cal-toggle'); if (t) t.setAttribute('aria-expanded', open ? 'true' : 'false');
+      }
+      months.forEach(function (m) {
+        var t = m.querySelector('.cal-toggle');
+        if (t) t.addEventListener('click', function () {
+          var willOpen = !m.classList.contains('open');
+          months.forEach(function (x) { setOpen(x, false); });
+          setOpen(m, willOpen);
+        });
+      });
+
+      // One birthday only: picking a day anywhere replaces the previous pick.
+      document.getElementById('calBox').addEventListener('click', function (e) {
         var b = e.target.closest('.cal-day'); if (!b) return;
+        var m = b.closest('.cal-month');
         document.querySelectorAll('.cal-day.sel').forEach(function (x) { x.classList.remove('sel'); });
+        months.forEach(function (x) { x.classList.remove('has-pick'); var p = x.querySelector('.cal-pick'); if (p) p.textContent = ''; });
         b.classList.add('sel');
         day = Number(b.getAttribute('data-day'));
-        pickedDayEl.innerHTML = 'Selected: <strong>' + ordinal(day) + ' ' + MONTH_NAME + '</strong>';
+        chosen = { month: m.getAttribute('data-month'), year: m.getAttribute('data-year'), name: m.getAttribute('data-name') };
+        m.classList.add('has-pick');
+        var pick = m.querySelector('.cal-pick'); if (pick) pick.textContent = ordinal(day);
+        pickedDayEl.innerHTML = 'Selected: <strong>' + ordinal(day) + ' ' + chosen.name + ' ' + chosen.year + '</strong>';
         checkValid();
       });
       if (sel) sel.addEventListener('change', checkValid);
@@ -847,7 +933,10 @@ function birthdayPage(record) {
         btn.disabled = true; btn.textContent = 'Uploading… 0%';
         var fd = new FormData();
         fd.append('day', String(day));
+        fd.append('month', chosen.month);
+        fd.append('year', chosen.year);
         if (sel) fd.append('selection', sel.value);
+        fd.append('position', posIn.value.trim());
         picked.forEach(function (p) { fd.append('images', p.file, p.file.name); });
         try {
           var data = await upload(fd, function (pct) { btn.textContent = pct < 100 ? 'Uploading… ' + pct + '%' : 'Submitting…'; });
@@ -859,17 +948,16 @@ function birthdayPage(record) {
       }
       btn.addEventListener('click', function () { hideBanner(); attemptSubmit(); });
     </script>`;
-  return shell(body, 'RoughBOOK — Your Birthday', expiryTimerScript(record.expiresAt));
+  return shell(body, 'FECAMDS BIRTHDAY — Your Birthday', expiryTimerScript(record.expiresAt));
 }
 
 // ── Stage 4: done ─────────────────────────────────────────────────────────────
 function donePage(record) {
-  const { month } = record.calendar;
-  const day = record.submitted?.day;
+  const { day, month, year } = record.submitted || {};
   const body = `
     <div class="center-icon">🎉</div>
     <h1 style="text-align:center;">Thanks, ${escapeHtml(record.name)}!</h1>
-    <div class="sub" style="text-align:center;">Your birthday${day ? ` (<strong>${day} ${escapeHtml(MONTH_NAMES[month - 1])}</strong>)` : ''} has been submitted. We'll be ready to celebrate with you.</div>
+    <div class="sub" style="text-align:center;">Your birthday${day && month ? ` (<strong>${day} ${escapeHtml(MONTH_NAMES[month - 1])} ${year}</strong>)` : ''} has been submitted. We'll be ready to celebrate with you.</div>
     <div class="banner bad" id="banner"></div>
     <div style="text-align:center;"><button type="button" class="link-btn" id="againBtn">Submit for someone else</button></div>
     <script>
@@ -879,5 +967,5 @@ function donePage(record) {
         catch (e) { this.disabled = false; showBanner('No connection. Please try again.', false); }
       });
     </script>`;
-  return shell(body, 'RoughBOOK — Submitted');
+  return shell(body, 'FECAMDS BIRTHDAY — Submitted');
 }
