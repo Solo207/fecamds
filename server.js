@@ -50,7 +50,7 @@ const DROPDOWN_LABEL  = 'Choose an option';
 const SENDS_PER_IP_PER_HOUR    = 10;
 const SENDS_PER_PHONE_PER_HOUR = 3;
 
-// Brand assets live in ./public (logo.png is already there).
+// Brand assets live in ./public (background.png is used for BOTH the page background and the logo).
 // To set the blurred page background, add ONE image named background.jpg (or .jpeg/.png/.webp)
 // to ./public, or set BACKGROUND_URL to an image link. With neither, a soft white/yellow
 // gradient is used instead.
@@ -67,10 +67,8 @@ function backgroundUrl() {
   return null;
 }
 
-// The logo is built into this file so the page never shows a broken image, even if
-// ./public/logo.png wasn't deployed. If you DO add public/logo.png it takes priority.
-// NOTE: the value below is only a 1x1 transparent placeholder. Paste your original LOGO_PNG
-// base64 string over it to keep the built-in fallback logo (or just keep public/logo.png).
+// The logo is taken from ./public/background.png (see sendLogo). This 1x1 transparent PNG is only
+// the last-resort fallback so the page never shows a broken image if that file is missing.
 const LOGO_PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=', 'base64');
 
 const MONTH_NAMES = ['January','February','March','April','May','June','July','August','September','October','November','December'];
@@ -325,10 +323,14 @@ function receiveImages(req, res, next) {
 }
 
 function sendLogo(req, res) {
-  const file = path.join(PUBLIC_DIR, 'logo.png');
-  res.set('Cache-Control', 'public, max-age=86400');
-  if (fs.existsSync(file)) return res.type('png').sendFile(file);
-  res.type('png').send(LOGO_PNG);
+  // Every logo on the site (page logo, favicon, apple-touch-icon) comes from the one image in ./public:
+  // background.png (or .jpg/.jpeg/.webp). No separate logo file is needed.
+  res.set('Cache-Control', 'public, max-age=3600');
+  for (const n of BG_FILE_NAMES) {
+    const file = path.join(PUBLIC_DIR, n);
+    if (fs.existsSync(file)) return res.sendFile(file);
+  }
+  res.type('png').send(LOGO_PNG); // only if no background image has been deployed at all
 }
 // Browsers ask for /favicon.ico on their own (and some ignore <link> tags), so serve the logo there too.
 app.get(['/assets/logo.png', '/favicon.ico', '/apple-touch-icon.png', '/apple-touch-icon-precomposed.png'], sendLogo);
@@ -533,7 +535,7 @@ const BASE_STYLE = `
   .wrap{max-width:440px;margin:0 auto;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px 16px;position:relative;z-index:1;}
   .card{background:rgba(236,236,234,.95);border:1px solid rgba(0,0,0,.08);border-radius:18px;padding:30px 26px 32px;width:100%;
     box-shadow:0 24px 60px rgba(0,0,0,.14);animation:slideIn .35s cubic-bezier(.4,0,.2,1);}
-  .logo{display:block;width:76px;height:76px;margin:0 auto 10px;}
+  .logo{display:block;width:76px;height:76px;margin:0 auto 10px;object-fit:contain;}
   @keyframes slideIn{from{opacity:0;transform:translateY(14px);}to{opacity:1;transform:translateY(0);}}
   @keyframes fadeIn{from{opacity:0;}to{opacity:1;}}
   .eyebrow{font-family:var(--mono);font-size:.7rem;font-weight:600;color:var(--accent2);letter-spacing:.14em;text-transform:uppercase;margin-bottom:6px;}
@@ -661,16 +663,16 @@ function shell(bodyHtml, title, extraScript) {
   <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
   <title>${escapeHtml(title)}</title>
   <meta name="theme-color" content="#ececea"/>
-  <link rel="icon" type="image/png" sizes="192x192" href="/assets/logo.png?v=2"/>
-  <link rel="shortcut icon" type="image/png" href="/assets/logo.png?v=2"/>
-  <link rel="apple-touch-icon" href="/assets/logo.png?v=2"/>
+  <link rel="icon" type="image/png" sizes="192x192" href="/assets/logo.png?v=3"/>
+  <link rel="shortcut icon" type="image/png" href="/assets/logo.png?v=3"/>
+  <link rel="apple-touch-icon" href="/assets/logo.png?v=3"/>
   <link href="https://fonts.googleapis.com/css2?family=Sora:wght@300;400;600;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet"/>
   <style>${BASE_STYLE}</style>${CLIENT_HELPERS}</head><body>
   ${(() => { const bg = backgroundUrl(); return bg
     ? `<div class="bg-image photo" style="background-image:url('${escapeHtml(bg)}')"></div>`
     : '<div class="bg-image"></div>'; })()}
   <div class="bg-veil"></div>
-  <div class="wrap"><div class="card"><img class="logo" src="/assets/logo.png" alt="FECAMDS logo" width="76" height="76"/>${bodyHtml}<div class="support">Need help? <a href="${escapeHtml(SUPPORT_URL)}" target="_blank" rel="noopener noreferrer">Contact the admin</a></div></div></div>
+  <div class="wrap"><div class="card"><img class="logo" src="/assets/logo.png?v=3" alt="FECAMDS logo" width="76" height="76"/>${bodyHtml}<div class="support">Need help? <a href="${escapeHtml(SUPPORT_URL)}" target="_blank" rel="noopener noreferrer">Contact the admin</a></div></div></div>
   ${extraScript || ''}
   </body></html>`;
 }
