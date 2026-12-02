@@ -293,12 +293,14 @@ function receiveImages(req, res, next) {
   });
 }
 
-app.get('/assets/logo.png', (req, res) => {
+function sendLogo(req, res) {
   const file = path.join(PUBLIC_DIR, 'logo.png');
   res.set('Cache-Control', 'public, max-age=86400');
-  if (fs.existsSync(file)) return res.sendFile(file);
+  if (fs.existsSync(file)) return res.type('png').sendFile(file);
   res.type('png').send(LOGO_PNG);
-});
+}
+// Browsers ask for /favicon.ico on their own (and some ignore <link> tags), so serve the logo there too.
+app.get(['/assets/logo.png', '/favicon.ico', '/apple-touch-icon.png', '/apple-touch-icon-precomposed.png'], sendLogo);
 app.use('/assets', express.static(PUBLIC_DIR, { maxAge: '1d', index: false, dotfiles: 'ignore' }));
 
 // ── Routes ────────────────────────────────────────────────────────────────────
@@ -470,22 +472,22 @@ const BASE_STYLE = `
   *,*::before,*::after{box-sizing:border-box;margin:0;padding:0;}
   :root{
     color-scheme:light;
-    --bg:#ffffff;--surface:#ffffff;--surface2:#f6f5f1;--border:#e3e1d8;
+    --bg:#ececea;--surface:#ececea;--surface2:#e1e1de;--border:#cdccc6;
     --accent:#FFD400;          /* brand yellow: fills, buttons, highlights */
-    --accent2:#8a6a00;         /* darker gold: yellow TEXT that must read on white */
+    --accent2:#7a5e00;         /* darker gold: yellow TEXT that must read on white */
     --good:#067647;--bad:#d92d20;--amber:#b07a00;
-    --text:#111111;--muted:#6b6b6b;--mono:'JetBrains Mono',monospace;
+    --text:#111111;--muted:#5c5c5c;--mono:'JetBrains Mono',monospace;
   }
   body{background:var(--bg);color:var(--text);font-family:'Sora',sans-serif;min-height:100vh;margin:0;overflow-x:hidden;}
 
   /* Page background: soft white/yellow gradient, or (with .photo) your image, blurred. */
   .bg-image{position:fixed;inset:0;z-index:0;pointer-events:none;
-    background:radial-gradient(circle at 15% 10%,rgba(255,212,0,.30),transparent 55%),radial-gradient(circle at 90% 90%,rgba(255,212,0,.16),transparent 50%),#fff;}
+    background:radial-gradient(circle at 15% 10%,rgba(255,212,0,.30),transparent 55%),radial-gradient(circle at 90% 90%,rgba(255,212,0,.16),transparent 50%),#ececea;}
   .bg-image.photo{inset:-40px;background-size:cover;background-position:center;background-repeat:no-repeat;filter:blur(18px);transform:translateZ(0);}
-  .bg-veil{position:fixed;inset:0;z-index:0;pointer-events:none;background:rgba(255,255,255,.38);}
+  .bg-veil{position:fixed;inset:0;z-index:0;pointer-events:none;background:rgba(232,232,230,.40);}
 
   .wrap{max-width:440px;margin:0 auto;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px 16px;position:relative;z-index:1;}
-  .card{background:rgba(255,255,255,.95);border:1px solid rgba(0,0,0,.06);border-radius:18px;padding:30px 26px 32px;width:100%;
+  .card{background:rgba(236,236,234,.95);border:1px solid rgba(0,0,0,.08);border-radius:18px;padding:30px 26px 32px;width:100%;
     box-shadow:0 24px 60px rgba(0,0,0,.14);animation:slideIn .35s cubic-bezier(.4,0,.2,1);}
   .logo{display:block;width:76px;height:76px;margin:0 auto 10px;}
   @keyframes slideIn{from{opacity:0;transform:translateY(14px);}to{opacity:1;transform:translateY(0);}}
@@ -500,7 +502,7 @@ const BASE_STYLE = `
   label{display:block;font-size:.78rem;color:var(--muted);margin-bottom:6px;letter-spacing:.02em;}
   input[type=text],select{width:100%;background:var(--surface2);border:1px solid var(--border);border-radius:10px;color:var(--text);
     font-family:'Sora',sans-serif;font-size:.92rem;padding:13px 14px;outline:none;transition:border-color .2s,box-shadow .2s;margin-bottom:4px;}
-  input::placeholder{color:#a3a3a3;}
+  input::placeholder{color:#8c8c8c;}
   input:focus,select:focus,.pin-box:focus,.phone-field:focus-within{border-color:#d4aa00;box-shadow:0 0 0 3px rgba(255,212,0,.28);}
   .field{margin-bottom:18px;}
   .err{color:var(--bad);font-size:.78rem;margin-top:6px;display:none;}
@@ -550,7 +552,7 @@ const BASE_STYLE = `
   .cal-month.open .cal-chev{transform:rotate(180deg);}
   .picked-day{font-size:.78rem;color:var(--muted);margin-top:8px;text-align:center;min-height:1.2em;}
   .picked-day strong{color:var(--accent2);}
-  .drop{border:1.5px dashed #cfcdc3;border-radius:12px;padding:22px 14px;text-align:center;cursor:pointer;transition:all .2s;color:var(--muted);font-size:.84rem;line-height:1.5;background:var(--surface2);}
+  .drop{border:1.5px dashed #b3b2aa;border-radius:12px;padding:22px 14px;text-align:center;cursor:pointer;transition:all .2s;color:var(--muted);font-size:.84rem;line-height:1.5;background:var(--surface2);}
   .drop:hover,.drop.over{border-color:#d4aa00;background:rgba(255,212,0,.12);color:var(--text);}
   .drop .hint{font-size:.72rem;margin-top:4px;}
   .drop.full{opacity:.5;cursor:default;}
@@ -599,8 +601,10 @@ function shell(bodyHtml, title, extraScript) {
   return `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"/>
   <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
   <title>${escapeHtml(title)}</title>
-  <meta name="theme-color" content="#ffffff"/>
-  <link rel="icon" type="image/png" href="/assets/logo.png"/><link rel="apple-touch-icon" href="/assets/logo.png"/>
+  <meta name="theme-color" content="#ececea"/>
+  <link rel="icon" type="image/png" sizes="192x192" href="/assets/logo.png?v=2"/>
+  <link rel="shortcut icon" type="image/png" href="/assets/logo.png?v=2"/>
+  <link rel="apple-touch-icon" href="/assets/logo.png?v=2"/>
   <link href="https://fonts.googleapis.com/css2?family=Sora:wght@300;400;600;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet"/>
   <style>${BASE_STYLE}</style>${CLIENT_HELPERS}</head><body>
   ${(() => { const bg = backgroundUrl(); return bg
