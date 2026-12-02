@@ -31,6 +31,8 @@ const TTL_MS            = 60 * 60 * 1000; // whole flow must finish within 1 hou
 const PIN_LENGTH        = 5;              // must match the length of the code n8n sends
 const MAX_PIN_ATTEMPTS  = 3;              // session is reset after this many wrong codes
 const MAX_PHONE_CHANGES = 3;              // session is reset after this many "go back" clicks
+const MAX_RESEND        = 3;              // "Resend code" taps allowed per number
+const RESEND_COOLDOWN_SECONDS = Number(process.env.RESEND_COOLDOWN_SECONDS) || 60; // wait before each resend
 const COUNTRY_CODE      = '234';          // fixed +234 shown in front of the number box
 const PHONE_LENGTH      = 10;             // digits typed after +234 (no leading 0)
 const SUPPORT_URL       = 'https://wa.me/2348138450036'; // "Contact the admin" link shown on every page
@@ -265,6 +267,23 @@ async function callWebhook(url, body, isForm = false) {
   }
 }
 
+// Asks n8n to send a WhatsApp code. Used by the first send and by "Resend code".
+// n8n replies { code: "" } on success or { info: "message" } when it refuses.
+async function requestCode(name, phone) {
+  const result = await callWebhook(SEND_CODE_URL, { name, phone });
+  if (!result.reachable) return { ok: false, status: 502, error: 'Could not reach the verification service. Please try again.' };
+
+  const info = infoText(result.data);
+  if (info) return { ok: false, status: 400, error: info };
+
+  const codeSent = result.data && typeof result.data === 'object' && Object.prototype.hasOwnProperty.call(result.data, 'code');
+  if (!codeSent) {
+    console.error('Unexpected send-code response:', result.status, result.raw.slice(0, 300));
+    return { ok: false, status: 502, error: 'Could not send a code right now. Please try again.' };
+  }
+  return { ok: true };
+}
+
 // Guard for every step after the first: valid session + on the expected stage.
 function requireStage(stage) {
   return (req, res, next) => {
@@ -338,17 +357,8 @@ app.post('/api/contact', async (req, res) => {
     return res.status(429).json({ ok: false, error: 'Too many code requests. Please wait a while and try again.' });
   }
 
-  const result = await callWebhook(SEND_CODE_URL, { name, phone });
-  if (!result.reachable) return res.status(502).json({ ok: false, error: 'Could not reach the verification service. Please try again.' });
-
-  const info = infoText(result.data);
-  if (info) return res.status(400).json({ ok: false, error: info });
-
-  const codeSent = result.data && typeof result.data === 'object' && Object.prototype.hasOwnProperty.call(result.data, 'code');
-  if (!codeSent) {
-    console.error('Unexpected send-code response:', result.status, result.raw.slice(0, 300));
-    return res.status(502).json({ ok: false, error: 'Could not send a code right now. Please try again.' });
-  }
+  const sent = await requestCode(name, phone);
+  if (!sent.ok) return res.status(sent.status).json({ ok: false, error: sent.error });
 
   if (!s) {
     const sid = randomUUID();
@@ -357,7 +367,7 @@ app.post('/api/contact', async (req, res) => {
     res.cookie(COOKIE_NAME, sid, { httpOnly: true, sameSite: 'lax', secure: req.secure, maxAge: TTL_MS });
   }
 
-  Object.assign(s.record, { name, phone, stage: 'pin', attempts: 0, codeSentAt: Date.now() });
+  Object.assign(s.record, { name, phone, stage: 'pin', attempts: 0, resendCount: 0, codeSentAt: Date.now() });
   persist();
   res.json({ ok: true });
 });
@@ -393,6 +403,28 @@ app.post('/api/verify', requireStage('pin'), async (req, res) => {
   persist();
   const remaining = MAX_PIN_ATTEMPTS - record.attempts;
   res.json({ ok: false, error: `${infoText(d) || 'Incorrect code, try again.'} (${remaining} attempt${remaining === 1 ? '' : 's'} left)` });
+});
+
+// "Resend code": same send-code webhook, at most MAX_RESEND times, one per cooldown window.
+// A failed send (n8n unreachable / refused) doesn't use up a resend.
+app.post('/api/resend', requireStage('pin'), async (req, res) => {
+  const { record } = req.bday;
+  const used = record.resendCount || 0;
+  if (used >= MAX_RESEND) return res.json({ ok: false, remaining: 0, error: `You've used all ${MAX_RESEND} resends.` });
+
+  const wait = Math.ceil(((record.codeSentAt || 0) + RESEND_COOLDOWN_SECONDS * 1000 - Date.now()) / 1000);
+  if (wait > 0) return res.status(429).json({ ok: false, remaining: MAX_RESEND - used, resendIn: wait, error: 'Please wait a moment before asking for another code.' });
+
+  if (overLimit('resend-ip:' + req.ip, 20)) return res.status(429).json({ ok: false, remaining: MAX_RESEND - used, resendIn: RESEND_COOLDOWN_SECONDS, error: 'Too many code requests. Please wait a while and try again.' });
+
+  const sent = await requestCode(record.name, record.phone);
+  if (!sent.ok) return res.status(sent.status).json({ ok: false, remaining: MAX_RESEND - used, error: sent.error });
+
+  record.resendCount = used + 1;
+  record.attempts    = 0;          // fresh code → fresh set of attempts
+  record.codeSentAt  = Date.now();
+  persist();
+  res.json({ ok: true, remaining: MAX_RESEND - record.resendCount, resendIn: RESEND_COOLDOWN_SECONDS });
 });
 
 // From the code page: go back and fix the number (capped so codes can't be spammed)
@@ -527,7 +559,7 @@ const BASE_STYLE = `
   .btn:disabled{opacity:.45;cursor:not-allowed;transform:none;box-shadow:none;}
   .link-btn{background:none;border:none;color:var(--muted);font-family:'Sora',sans-serif;font-size:.8rem;cursor:pointer;text-decoration:underline;}
   .link-btn:disabled{opacity:.4;cursor:default;}
-  .pin-row{display:flex;gap:8px;margin-bottom:6px;}
+  .pin-row{display:flex;gap:8px;margin-bottom:14px;}
   .pin-box{width:100%;aspect-ratio:1;text-align:center;font-family:var(--mono);font-size:1.3rem;font-weight:600;
     background:var(--surface2);border:1px solid var(--border);border-radius:10px;color:var(--text);outline:none;transition:border-color .2s,box-shadow .2s;}
   .phone-field{display:flex;align-items:stretch;background:var(--surface2);border:1px solid var(--border);border-radius:10px;overflow:hidden;cursor:text;margin-bottom:4px;transition:border-color .2s,box-shadow .2s;}
@@ -571,6 +603,10 @@ const BASE_STYLE = `
   .thumb img{width:100%;height:100%;object-fit:cover;display:block;}
   .thumb button{position:absolute;top:4px;right:4px;width:24px;height:24px;border-radius:50%;border:none;background:rgba(0,0,0,.72);color:#fff;cursor:pointer;font-size:.8rem;line-height:24px;}
   .thumb .size{position:absolute;left:0;right:0;bottom:0;font-family:var(--mono);font-size:.6rem;padding:3px 5px;background:rgba(0,0,0,.62);color:#fff;}
+  .resend-row{text-align:center;margin-top:16px;}
+  .resend-btn{background:none;border:none;color:var(--accent2);font-family:'Sora',sans-serif;font-size:.86rem;font-weight:700;cursor:pointer;text-decoration:underline;}
+  .resend-btn:disabled{color:var(--muted);font-weight:400;cursor:default;text-decoration:none;}
+  .resend-note{font-size:.72rem;color:var(--muted);margin-top:4px;min-height:1em;}
   .support{margin-top:22px;padding-top:14px;border-top:1px solid var(--border);text-align:center;font-size:.78rem;color:var(--muted);}
   .support a{color:var(--accent2);font-weight:600;text-decoration:underline;}
   .support a:hover{color:var(--text);}
@@ -756,6 +792,9 @@ function contactPage(record) {
 
 // ── Stage 2: code ─────────────────────────────────────────────────────────────
 function pinPage(record) {
+  // Seconds left on the resend cooldown, worked out here (server clock) so a reload can't reset it.
+  const resendIn   = Math.max(0, Math.ceil(((record.codeSentAt || Date.now()) + RESEND_COOLDOWN_SECONDS * 1000 - Date.now()) / 1000));
+  const resendLeft = Math.max(0, MAX_RESEND - (record.resendCount || 0));
   const boxes = Array.from({ length: PIN_LENGTH }, () => `<input class="pin-box" maxlength="1" inputmode="numeric" pattern="[0-9]*"/>`).join('');
   const body = `
     <div class="expiry-timer" id="expiryTimer"></div>
@@ -767,7 +806,8 @@ function pinPage(record) {
     <div class="pin-row">${boxes}</div>
     <div class="err" id="pinErr" style="text-align:center;margin-bottom:14px;">Please enter all ${PIN_LENGTH} digits.</div>
     <button class="btn" id="submitBtn">Verify code</button>
-    <div style="text-align:center;margin-top:14px;"><button type="button" class="link-btn" id="backBtn">Wrong number or no code? Go back</button></div>
+    <div class="resend-row"><button type="button" class="resend-btn" id="resendBtn" disabled>Resend code</button><div class="resend-note" id="resendNote"></div></div>
+    <div style="text-align:center;margin-top:12px;"><button type="button" class="link-btn" id="backBtn">Wrong number? Go back</button></div>
     <script>
       var PIN_LEN = ${PIN_LENGTH};
       var boxes = Array.prototype.slice.call(document.querySelectorAll('.pin-box'));
@@ -822,6 +862,50 @@ function pinPage(record) {
         } catch (e) { backBtn.disabled = false; retryOnReconnect(attemptBack); }
       }
       backBtn.addEventListener('click', function () { hideBanner(); attemptBack(); });
+
+      // ── Resend code: timed button, limited number of uses ──
+      var resendBtn = document.getElementById('resendBtn'), resendNote = document.getElementById('resendNote');
+      var RESEND_SECONDS = ${RESEND_COOLDOWN_SECONDS}, resendLeft = ${resendLeft}, cd = null;
+
+      function fmt(sec) { return Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0'); }
+      function paintNote() {
+        resendNote.textContent = resendLeft > 0 ? resendLeft + (resendLeft === 1 ? ' resend left' : ' resends left') : 'No resends left';
+      }
+      function startCooldown(secs) {
+        clearInterval(cd);
+        var left = secs;
+        function paint() {
+          if (resendLeft <= 0) { resendBtn.disabled = true; resendBtn.textContent = 'Resend code'; clearInterval(cd); return; }
+          if (left > 0) { resendBtn.disabled = true; resendBtn.textContent = 'Resend code in ' + fmt(left); }
+          else { resendBtn.disabled = false; resendBtn.textContent = 'Resend code'; clearInterval(cd); }
+        }
+        paint();
+        if (left > 0 && resendLeft > 0) cd = setInterval(function () { left--; paint(); }, 1000);
+      }
+
+      async function attemptResend() {
+        hideBanner(); resendBtn.disabled = true; resendBtn.textContent = 'Sending…';
+        try {
+          var data = await postJSON('/api/resend', {});
+          if (typeof data.remaining === 'number') resendLeft = data.remaining;
+          paintNote();
+          if (data.ok) {
+            showBanner('A new code has been sent to your WhatsApp.', true);
+            boxes.forEach(function (b) { b.value = ''; }); boxes[0].focus();
+            startCooldown(data.resendIn || RESEND_SECONDS);
+            return;
+          }
+          if (endFlow(data)) return;
+          showBanner(data.error || 'Could not resend the code. Please try again.', false);
+          startCooldown(typeof data.resendIn === 'number' ? data.resendIn : 0);
+        } catch (e) {
+          showBanner('No connection. Please try again.', false);
+          startCooldown(0);
+        }
+      }
+      resendBtn.addEventListener('click', attemptResend);
+      paintNote();
+      startCooldown(${resendIn});
       boxes[0].focus();
     </script>`;
   return shell(body, 'FECAMDS BIRTHDAY — Enter Code', expiryTimerScript(record.expiresAt));
