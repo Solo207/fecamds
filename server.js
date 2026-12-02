@@ -143,6 +143,15 @@ function formatPhone(full) {
   return `+${COUNTRY_CODE} ${local.slice(0, 3)} ${local.slice(3, 6)} ${local.slice(6)}`.trim();
 }
 
+// Full name = at least two names separated by a space. Each name is 2+ letters; hyphens,
+// apostrophes and dots are allowed inside (Okonjo-Iweala, O'Brien), digits and symbols are not.
+const NAME_PART = /^[\p{L}][\p{L}'’.-]*$/u;
+const FULL_NAME_ERROR = 'Please enter your full name — at least two names with a space between them, e.g. Ada Okafor.';
+function isFullName(name) {
+  const parts = name.split(' ');
+  return name.length <= NAME_MAX && parts.length >= 2 && parts.every(p => p.length >= 2 && NAME_PART.test(p));
+}
+
 // Accepts 2, "2", "02", "February", "feb" → 2
 function parseMonth(v) {
   if (v == null) return null;
@@ -321,7 +330,7 @@ app.post('/api/contact', async (req, res) => {
   let digits = String(req.body?.phone || '').replace(/\D/g, '');
   if (digits.startsWith(COUNTRY_CODE) && digits.length > PHONE_LENGTH) digits = digits.slice(COUNTRY_CODE.length);
   digits = digits.replace(/^0+/, '');
-  if (name.length < 2 || name.length > NAME_MAX) return res.status(400).json({ ok: false, error: 'Please enter your name.' });
+  if (!isFullName(name)) return res.status(400).json({ ok: false, error: FULL_NAME_ERROR });
   if (!isValidPhone(digits)) return res.status(400).json({ ok: false, error: `Please enter all ${PHONE_LENGTH} digits of your WhatsApp number.` });
   const phone = COUNTRY_CODE + digits;
 
@@ -660,12 +669,12 @@ function contactPage(record) {
     <div class="eyebrow">FECAMDS BIRTHDAY</div>
     <h1>Let's get your birthday in 🎂</h1>
     ${stepDots('contact')}
-    <div class="sub">Enter your name and WhatsApp number. We'll send you a verification code on WhatsApp.</div>
+    <div class="sub">Enter your full name and WhatsApp number. We'll send you a verification code on WhatsApp.</div>
     <div class="banner bad" id="banner"></div>
     <div class="field">
-      <label for="name">Your name</label>
+      <label for="name">Full name</label>
       <input id="name" type="text" maxlength="${NAME_MAX}" autocomplete="name" placeholder="e.g. Ada Okafor" value="${escapeHtml(prefillName)}"/>
-      <div class="err" id="nameErr">Please enter your name.</div>
+      <div class="err" id="nameErr">Please enter your full name — at least two names with a space between them, e.g. Ada Okafor.</div>
     </div>
     <div class="field">
       <label for="phone">WhatsApp number</label>
@@ -696,7 +705,11 @@ function contactPage(record) {
         return f.length;
       }
       function digits() { return phoneIn.value.replace(/[^0-9]/g, ''); }
-      function nameOk() { return nameIn.value.trim().length >= 2; }
+      // At least two names separated by a space, each 2+ characters, no digits. (Server re-checks.)
+      function nameOk() {
+        var parts = nameIn.value.trim().split(' ').filter(function (p) { return p; });
+        return parts.length >= 2 && parts.every(function (p) { return p.length >= 2 && !/[0-9]/.test(p); });
+      }
       function phoneOk() { return digits().length === PHONE_LEN; }
 
       phoneIn.addEventListener('input', function () {
