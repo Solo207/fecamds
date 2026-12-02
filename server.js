@@ -549,6 +549,9 @@ const BASE_STYLE = `
   .field{margin-bottom:18px;}
   .err{color:var(--bad);font-size:.78rem;margin-top:6px;display:none;}
   .err.show{display:block;animation:fadeIn .2s ease;}
+  .err.reserve{display:block;visibility:hidden;min-height:1.3em;}   /* space is always held, so showing it never shifts the form */
+  .err.reserve.show{visibility:visible;}
+  input[type=text].bad{border-color:var(--bad);}
   .banner{font-size:.82rem;padding:12px 14px;border-radius:10px;margin-bottom:16px;display:none;line-height:1.5;}
   .banner.show{display:block;animation:fadeIn .2s ease;}
   .banner.bad{background:#fef3f2;border:1px solid #fecdca;color:#b42318;}
@@ -707,10 +710,10 @@ function contactPage(record) {
     ${stepDots('contact')}
     <div class="sub">Enter your full name and WhatsApp number. We'll send you a verification code on WhatsApp.</div>
     <div class="banner bad" id="banner"></div>
-    <div class="field">
+    <div class="field" style="margin-bottom:8px;">
       <label for="name">Full name</label>
       <input id="name" type="text" maxlength="${NAME_MAX}" autocomplete="name" placeholder="e.g. Ada Okafor" value="${escapeHtml(prefillName)}"/>
-      <div class="err" id="nameErr">Please enter your full name — at least two names with a space between them, e.g. Ada Okafor.</div>
+      <div class="err reserve" id="nameErr">Enter at least two names, e.g. Ada Okafor.</div>
     </div>
     <div class="field">
       <label for="phone">WhatsApp number</label>
@@ -758,7 +761,9 @@ function contactPage(record) {
         try { phoneIn.setSelectionRange(pos, pos); } catch (e) {}
         if (phoneOk()) { phoneErr.classList.remove('show'); field.classList.remove('bad'); }
       });
-      nameIn.addEventListener('input', function () { if (nameOk()) nameErr.classList.remove('show'); });
+      function showNameError(show) { nameErr.classList.toggle('show', show); nameIn.classList.toggle('bad', show); }
+      nameIn.addEventListener('blur', function () { showNameError(!nameOk()); });          // as soon as they leave the field
+      nameIn.addEventListener('input', function () { if (nameOk()) showNameError(false); }); // clears the moment it's fixed
       nameIn.addEventListener('keydown', function (e) { if (e.key === 'Enter') phoneIn.focus(); });
       phoneIn.addEventListener('keydown', function (e) { if (e.key === 'Enter') btn.click(); });
       field.addEventListener('mousedown', function (e) { if (e.target !== phoneIn) { e.preventDefault(); phoneIn.focus(); } });
@@ -781,7 +786,7 @@ function contactPage(record) {
       btn.addEventListener('click', function () {
         hideBanner();
         var ok = true;
-        if (!nameOk()) { nameErr.classList.add('show'); ok = false; }
+        if (!nameOk()) { showNameError(true); ok = false; }
         if (!phoneOk()) { phoneErr.classList.add('show'); field.classList.add('bad'); ok = false; }
         if (!ok) return;
         attemptSend();
