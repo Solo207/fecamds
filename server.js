@@ -867,7 +867,6 @@ function pinPage(record) {
       var resendBtn = document.getElementById('resendBtn'), resendNote = document.getElementById('resendNote');
       var RESEND_SECONDS = ${RESEND_COOLDOWN_SECONDS}, resendLeft = ${resendLeft}, cd = null;
 
-      function fmt(sec) { return Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0'); }
       function paintNote() {
         resendNote.textContent = resendLeft > 0 ? resendLeft + (resendLeft === 1 ? ' resend left' : ' resends left') : 'No resends left';
       }
@@ -876,7 +875,7 @@ function pinPage(record) {
         var left = secs;
         function paint() {
           if (resendLeft <= 0) { resendBtn.disabled = true; resendBtn.textContent = 'Resend code'; clearInterval(cd); return; }
-          if (left > 0) { resendBtn.disabled = true; resendBtn.textContent = 'Resend code in ' + fmt(left); }
+          if (left > 0) { resendBtn.disabled = true; resendBtn.textContent = 'Resend code (' + left + 's)'; }
           else { resendBtn.disabled = false; resendBtn.textContent = 'Resend code'; clearInterval(cd); }
         }
         paint();
